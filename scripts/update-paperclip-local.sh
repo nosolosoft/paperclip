@@ -114,7 +114,13 @@ if [ "$MODE" = "stable" ] || [ "$MODE" = "--stable" ]; then
   # Do not `exit` from awk after the first match here: with `set -o pipefail`,
   # early awk exit can SIGPIPE `gh release list`, yielding exit 141 before the
   # updater has created backups or touched the repo.
-  LATEST_STABLE_TAG="$(gh release list --repo paperclipai/paperclip --limit 50 | awk -F'\t' '$1 ~ /^v[0-9]/ && $1 !~ /canary/ && !found { print $1; found=1 }')"
+  # Prefer the release GitHub flags as "Latest": list order follows publish/edit
+  # time, so a re-published older release (e.g. v2026.1012.0) can sort first.
+  RELEASES="$(gh release list --repo paperclipai/paperclip --limit 50)"
+  LATEST_STABLE_TAG="$(awk -F'\t' '$2 == "Latest" && $1 ~ /^v[0-9]/ && $1 !~ /canary/ && !found { print $1; found=1 }' <<<"$RELEASES")"
+  if [ -z "${LATEST_STABLE_TAG:-}" ]; then
+    LATEST_STABLE_TAG="$(awk -F'\t' '$1 ~ /^v[0-9]/ && $1 !~ /canary/ && !found { print $1; found=1 }' <<<"$RELEASES")"
+  fi
   if [ -z "${LATEST_STABLE_TAG:-}" ]; then
     echo "ERROR: could not determine latest stable Paperclip release tag" >&2
     exit 1

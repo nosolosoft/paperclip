@@ -3010,6 +3010,10 @@ async function recordGitOperation(
         command: "git",
         args: input.args,
         cwd: input.cwd,
+        // Same C-locale pin as runGit: callers match git error text
+        // (gitErrorIncludes "invalid reference" / "already exists"), which a
+        // localized host (es_ES) would otherwise break.
+        env: { ...process.env, LC_ALL: "C", LANG: "C" },
       });
       stdout = result.stdout;
       stderr = result.stderr;

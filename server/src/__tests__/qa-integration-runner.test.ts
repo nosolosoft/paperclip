@@ -26,7 +26,7 @@ vi.mock("../services/qa-merge-gate.js", async (importOriginal) => ({
 
 const execFileAsync = promisify(execFile);
 const support = await getEmbeddedPostgresTestSupport();
-const describePostgres = support.supported ? describe.sequential : describe.skip;
+const describePostgres = support.supported ? describe : describe.skip;
 if (!support.supported) console.warn(`Skipping QA integration runner tests: ${support.reason ?? "unsupported environment"}`);
 
 interface Repository {

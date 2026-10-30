@@ -169,6 +169,8 @@ describe("project env routes", () => {
     });
     mockGetTelemetryClient.mockReturnValue({ track: vi.fn() });
     mockProjectService.resolveByReference.mockResolvedValue({ ambiguous: false, project: null });
+    // Upstream resolves non-UUID references for company-scoped actors through list().
+    mockProjectService.list.mockResolvedValue([]);
     mockProjectService.validateQaPolicy.mockResolvedValue(undefined);
     mockProjectService.createWorkspace.mockResolvedValue(null);
     mockProjectService.listWorkspaces.mockResolvedValue([]);

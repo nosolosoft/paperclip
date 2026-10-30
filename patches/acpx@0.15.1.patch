@@ -1,7 +1,16 @@
 diff --git a/dist/live-checkpoint-sB7dFOYR.js b/dist/live-checkpoint-sB7dFOYR.js
-index 021c4e48b76c69d9f9b526e074d3698c6e42c134..587a831463742b2880dc218315a8021a35098504 100644
+index 021c4e48b76c69d9f9b526e074d3698c6e42c134..4e343ff8d4b48d92e666708b3e6d151dc0f3cdc9 100644
 --- a/dist/live-checkpoint-sB7dFOYR.js
 +++ b/dist/live-checkpoint-sB7dFOYR.js
+@@ -6,7 +6,7 @@ import os from "node:os";
+ import { randomUUID } from "node:crypto";
+ import { execFile, spawn } from "node:child_process";
+ import { Readable, Writable } from "node:stream";
+-import { PROTOCOL_VERSION, client, methods } from "@agentclientprotocol/sdk";
++import { PROTOCOL_VERSION, RequestError, client, methods } from "@agentclientprotocol/sdk";
+ import readline from "node:readline/promises";
+ //#region src/errors.ts
+ var AcpxOperationalError = class extends Error {
 @@ -2793,7 +2793,7 @@ function readCommandLineChar(state) {
  		escaping: false,
  		hasPart: true
@@ -163,7 +172,17 @@ index 021c4e48b76c69d9f9b526e074d3698c6e42c134..587a831463742b2880dc218315a8021a
  		};
  	}
  	logAgentLaunch(plan) {
-@@ -6655,6 +6671,27 @@ async function withConnectedSession(options) {
+@@ -5286,6 +5302,9 @@ var AcpClient = class {
+ 			return await this.filesystem.readTextFile(params);
+ 		} catch (error) {
+ 			this.recordPermissionError(params.sessionId, error);
++			// Keep ENOENT distinct from permission and other filesystem failures.
++			// The ACP peer must receive a resource error before it creates a file.
++			if (error && typeof error === "object" && error.code === "ENOENT") throw RequestError.resourceNotFound(params.path);
+ 			throw error;
+ 		}
+ 	}
+@@ -6655,6 +6674,27 @@ async function withConnectedSession(options) {
  //#region src/runtime/engine/prompt-turn.ts
  const SESSION_REPLY_IDLE_MS = 1e3;
  const SESSION_REPLY_DRAIN_TIMEOUT_MS = 5e3;
@@ -191,7 +210,7 @@ index 021c4e48b76c69d9f9b526e074d3698c6e42c134..587a831463742b2880dc218315a8021a
  function responseMetaField(meta) {
  	return meta === void 0 ? {} : { _meta: meta };
  }
-@@ -6679,6 +6716,20 @@ async function runPromptTurn(params) {
+@@ -6679,6 +6719,20 @@ async function runPromptTurn(params) {
  			idleMs: SESSION_REPLY_IDLE_MS,
  			timeoutMs: SESSION_REPLY_DRAIN_TIMEOUT_MS
  		}).catch(() => {});

@@ -302,7 +302,8 @@ describe("legacy continuation persisted authority", () => {
       });
       try {
         expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
-        expect(intercepted).toHaveBeenCalledOnce();
+        // Upstream reconciliation opens additional transactions; the escalation race only needs the first.
+        expect(intercepted).toHaveBeenCalled();
         expect((await f.actions())[0]).toMatchObject({ id: f.action.id, status: "active", ownerType: "board", attemptCount: 2 });
         expect(await f.issue()).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId });
       } finally {

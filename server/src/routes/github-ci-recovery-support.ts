@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { unprocessable } from "../errors.js";
-import { logActivity } from "../services/index.js";
+import { logActivity } from "../services/activity-log.js";
 import { assertAuthenticated, getActorInfo } from "./authz.js";
 
 const githubPrUrlSchema = z.string().trim().regex(

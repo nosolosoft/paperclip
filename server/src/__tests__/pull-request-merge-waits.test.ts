@@ -15,7 +15,7 @@ import type { PullRequestMergeDetails } from "../services/github-pull-request-me
 import { QA_MERGE_GATE_SYSTEM_ACTOR_ID } from "../services/qa-merge-gate.js";
 
 const support = await getEmbeddedPostgresTestSupport();
-const describeDatabase = support.supported ? describe.sequential : describe.skip;
+const describeDatabase = support.supported ? describe : describe.skip;
 const url = "https://github.com/acme/app/pull/123";
 const merged: PullRequestMergeDetails = { state: "merged", headRef: "feature", headSha: "abc" };
 

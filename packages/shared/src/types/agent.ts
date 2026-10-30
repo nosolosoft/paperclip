@@ -1,5 +1,7 @@
+import type { AgentLifecycleState } from "./agent-lifecycle.js";
 import type { AgentAppearance } from "../agent-appearance.js";
 import type { AiConnectionLoginIntent } from "../ai-connections.js";
+import type { AiRuntimeConnectionBinding } from "../ai-connection-router.js";
 import type {
   AgentAdapterType,
   PauseReason,
@@ -29,7 +31,7 @@ export interface AgentExecutionWorkspaceConfig {
 }
 
 export type AgentRuntimeConfig = Record<string, unknown> & {
-  aiConnection?: import("../ai-connections.js").AiConnectionBinding;
+  aiConnection?: AiRuntimeConnectionBinding;
   executionWorkspace?: AgentExecutionWorkspaceConfig;
 };
 
@@ -95,6 +97,9 @@ export interface Agent {
   appearance?: AgentAppearance | null;
   avatarUrl?: string;
   status: AgentStatus;
+  lifecycleState?: AgentLifecycleState;
+  lifecycleVersion?: number;
+  lifecycleError?: string | null;
   reportsTo: string | null;
   capabilities: string | null;
   adapterType: AgentAdapterType;
@@ -420,4 +425,12 @@ export interface AgentInstructionCandidate {
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Public cryptographic identity; private material is runtime-only. */
+export interface AgentPublicIdentity {
+  algorithm: "Ed25519";
+  keyId: string;
+  publicKeyPem: string;
+  createdAt: string;
 }

@@ -42,6 +42,7 @@ import {
 } from "./trust-policy.js";
 import { qaReviewEvidenceSchema } from "./project.js";
 import { objectWithoutDefaults } from "./partial.js";
+import { questionSetToAskUserQuestionsPayload } from "../question-set.js";
 
 export const issueBlockedInboxStateSchema = z.enum([
   "needs_attention",
@@ -577,6 +578,10 @@ export const retryWorkspaceExportSchema = z.object({
 
 export const resolveIssueRecoveryActionSchema = z
   .object({
+    workspaceBaseRef: z.object({
+      requestedRef: z.string().trim().min(1).max(1024),
+      branch: z.string().trim().refine(isValidExistingBranchName, { message: "Choose a valid Git branch name" }),
+    }).strict().optional(),
     executionReconciliation: z
       .object({
         runId: z.string().guid(),
@@ -589,7 +594,7 @@ export const resolveIssueRecoveryActionSchema = z
       .optional(),
     actionId: z.string().guid().optional(),
     outcome: z.enum(RESOLVE_ISSUE_RECOVERY_ACTION_OUTCOMES),
-    sourceIssueStatus: z.enum(["todo", "done", "in_review", "blocked"]),
+    sourceIssueStatus: z.enum(ISSUE_STATUSES),
     qaVerdict: z.enum(["pass", "fail"]).optional(),
     assigneeAgentId: z.string().uuid().optional().nullable(),
     clearAssignee: z.boolean().optional(),
@@ -597,7 +602,13 @@ export const resolveIssueRecoveryActionSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
+    if (value.workspaceBaseRef && (!value.actionId || value.outcome !== "restored" || value.sourceIssueStatus !== "todo" || value.executionReconciliation)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workspaceBaseRef"], message: "Branch repair must retry the exact recovery action" });
+    }
     if (value.outcome === "restored") {
+      // A retained-source repair records evidence without changing task state.
+      // The route verifies the exact server-owned source and unchanged status.
+      if (value.executionReconciliation?.workspaceRepairEvidence) return;
       if (
         value.sourceIssueStatus !== "todo" &&
         value.sourceIssueStatus !== "done" &&
@@ -705,6 +716,7 @@ const createIssueBaseSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   projectWorkspaceId: z.string().guid().optional().nullable(),
   goalId: z.string().guid().optional().nullable(),
+  visibility: z.enum(["open", "private"]).optional().default("open"),
   parentId: z.string().guid().optional().nullable(),
   blockedByIssueIds: z.array(z.string().guid()).optional(),
   unblockDescriptor: z
@@ -899,6 +911,8 @@ export const updateIssueSchema = objectWithoutDefaults(
 )
   .partial()
   .extend({
+    /** Reject a policy write if the policy changed after the caller read it. */
+    expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
@@ -1143,8 +1157,18 @@ const connectionIntentBrandAssetSchema = z
 
 export const connectionIntentPayloadSchema = z
   .object({
+    accessRequest: z.object({
+      connectionId: z.string().guid(),
+      connectionName: z.string().trim().min(1).max(160),
+      tools: z.array(z.object({
+        catalogEntryId: z.string().guid(),
+        toolName: z.string().trim().min(1).max(160),
+        versionHash: z.string().min(1).max(256),
+        permission: z.enum(["allowed", "ask_first"]),
+      }).strict()).min(1).max(20).refine(tools => new Set(tools.map(tool => tool.catalogEntryId)).size === tools.length, "Requested tools must be unique"),
+    }).strict().optional(),
     upstreamService: z.object({ slug: z.string().min(1).max(120), name: z.string().min(1).max(160), selectionInteractionId: z.string().guid().optional() }).strict().optional(),
-    purpose: z.literal("ai").optional(),
+    purpose: z.enum(["ai", "channel"]).optional(),
     version: z.literal(1),
     serviceSlug: z.string().trim().min(1).max(120),
     serviceName: z.string().trim().min(1).max(160),
@@ -1304,6 +1328,7 @@ const paperclipQuestionSchema = z
     helpText: z.string().max(4000).optional(),
     required: z.boolean(),
     answerMode: z.enum(["single_select", "multi_select", "text"]),
+    initialText: z.string().refine(value => value.length <= 200000 && Array.from(value).length <= 100000, "initial text exceeds 100000 Unicode code points").optional(),
     options: z.array(paperclipQuestionOptionSchema).max(128).optional(),
     customAnswer: z
       .object({
@@ -1324,6 +1349,9 @@ const paperclipQuestionSchema = z
       .optional(),
   })
   .superRefine((value, ctx) => {
+    if (value.initialText !== undefined && value.answerMode !== "text") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "only text questions can define initial text", path: ["initialText"] });
+    }
     if (
       value.answerMode === "text" &&
       value.options &&
@@ -1414,18 +1442,20 @@ export const paperclipQuestionSetPayloadSchema = z
     }
   });
 
+const askUserQuestionsPayloadFields = {
+  version: z.literal(1),
+  title: z.string().trim().max(240).nullable().optional(),
+  submitLabel: z.string().trim().max(120).nullable().optional(),
+  supersedeOnUserComment: z.boolean().optional(),
+  questions: z.array(askUserQuestionsQuestionSchema).min(1).max(64),
+  /** Exact canonical presentation retained for a recovered harness request. */
+  questionSet: paperclipQuestionSetPayloadSchema.optional(),
+  /** Stable correlation for draft handoff from a live runtime request. */
+  runtimeRequestId: z.string().trim().min(1).max(255).nullable().optional(),
+};
+
 export const askUserQuestionsPayloadSchema = z
-  .object({
-    version: z.literal(1),
-    title: z.string().trim().max(240).nullable().optional(),
-    submitLabel: z.string().trim().max(120).nullable().optional(),
-    supersedeOnUserComment: z.boolean().optional(),
-    questions: z.array(askUserQuestionsQuestionSchema).min(1).max(64),
-    /** Exact canonical presentation retained for a recovered harness request. */
-    questionSet: paperclipQuestionSetPayloadSchema.optional(),
-    /** Stable correlation for draft handoff from a live runtime request. */
-    runtimeRequestId: z.string().trim().min(1).max(255).nullable().optional(),
-  })
+  .object(askUserQuestionsPayloadFields)
   .superRefine((value, ctx) => {
     const seenQuestionIds = new Set<string>();
     for (const [questionIndex, question] of value.questions.entries()) {
@@ -1472,8 +1502,9 @@ export const askUserQuestionsPayloadSchema = z
 export const askUserQuestionsAnswerSchema = z.object({
   questionId: z.string().trim().min(1).max(160),
   optionIds: z.array(z.string().trim().min(1).max(160)).max(129),
-  otherText: multilineTextSchema
-    .pipe(z.string().trim().max(100000))
+  // The persisted question determines whether this is exact editor text or a
+  // legacy custom answer; normalize only after that trusted context is known.
+  otherText: z.string().max(100000)
     .nullable()
     .optional(),
 });
@@ -1942,7 +1973,7 @@ const createIssueThreadInteractionCommon = {
 
 // Validate dual representations on creation, not when reading historical rows.
 // Otherwise a partial canonical form can hide required storage questions.
-const createAskUserQuestionsPayloadSchema = askUserQuestionsPayloadSchema.superRefine((value, ctx) => {
+const createLegacyAskUserQuestionsPayloadSchema = askUserQuestionsPayloadSchema.superRefine((value, ctx) => {
   if (!value.questionSet) return;
   const shown = new Set(value.questionSet.questions.map((question) => question.id));
   const stored = new Set(value.questions.map((question) => question.id));
@@ -1962,7 +1993,7 @@ const createAskUserQuestionsPayloadSchema = askUserQuestionsPayloadSchema.superR
       path: ["questionSet", "questions", index, field],
       message: `questionSet ${field} must match the corresponding questions entry.`,
     });
-    if (question.prompt !== storage.prompt) mismatch("prompt");
+    if (question.prompt.trim() !== storage.prompt) mismatch("prompt");
     // An omitted storage flag adds no constraint; an explicit flag must agree.
     if (storage.required !== undefined && question.required !== storage.required) mismatch("required");
     const mode = question.answerMode === "multi_select" ? "multi" : "single";
@@ -1972,11 +2003,26 @@ const createAskUserQuestionsPayloadSchema = askUserQuestionsPayloadSchema.superR
     } else {
       // Text/custom-answer sentinels are storage compatibility, not visible choices.
       const choices = storage.options.filter((option) => !option.freeText);
-      const canonical = new Map((question.options ?? []).map((option) => [option.id, option.label]));
+      const canonical = new Map((question.options ?? []).map((option) => [option.id, option.label.trim()]));
       if (choices.length !== canonical.size || choices.some((option) => canonical.get(option.id) !== option.label)) mismatch("options");
+      const allowsCustomAnswer = storage.allowOther === true || storage.options.some((option) => option.freeText);
+      if (Boolean(question.customAnswer?.enabled) !== allowsCustomAnswer) mismatch("customAnswer");
     }
   }
 });
+
+const createAskUserQuestionsPayloadSchema = z.union([
+  createLegacyAskUserQuestionsPayloadSchema,
+  z.object({
+    ...askUserQuestionsPayloadFields,
+    // Do not discard an explicitly supplied conflicting compatibility form.
+    questions: z.never().optional(),
+    questionSet: paperclipQuestionSetPayloadSchema,
+  }).transform(({ questions: _questions, ...value }): z.input<typeof createLegacyAskUserQuestionsPayloadSchema> => ({
+    ...questionSetToAskUserQuestionsPayload(value.questionSet),
+    ...value,
+  })).pipe(createLegacyAskUserQuestionsPayloadSchema),
+]);
 
 export const createIssueThreadInteractionSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -2047,6 +2093,9 @@ export const createIssueThreadInteractionSchema = z.discriminatedUnion("kind", [
 ]);
 
 export type CreateIssueThreadInteraction = z.infer<
+  typeof createIssueThreadInteractionSchema
+>;
+export type CreateIssueThreadInteractionInput = z.input<
   typeof createIssueThreadInteractionSchema
 >;
 

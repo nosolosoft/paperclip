@@ -50,7 +50,7 @@ vi.mock("../services/github-external-object-provider.js", async (importOriginal)
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 const PR_URL = "https://github.com/example/repo/pull/1";
 const PASS_SHA = "a".repeat(40);
@@ -64,7 +64,7 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
-describe.sequential("resolveQaMergeGateCommitTrees boundary", () => {
+describe("resolveQaMergeGateCommitTrees boundary", () => {
   const db = {} as Db; // The existing token mock never accesses the database.
   const input = {
     companyId: "11111111-1111-4111-8111-111111111111",

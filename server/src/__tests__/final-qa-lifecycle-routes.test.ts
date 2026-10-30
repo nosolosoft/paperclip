@@ -43,7 +43,7 @@ vi.mock("../services/qa-merge-gate.js", async (importOriginal) => {
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 const ACCEPTANCE_CRITERIA = [
   "Engineer handoff routes to the configured final QA agent",
   "Final QA decisions preserve fresh structured evidence",

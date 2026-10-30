@@ -61,7 +61,7 @@ describe("owner-sticky disposition repair", () => {
 });
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeDatabase = embeddedPostgresSupport.supported ? describe.sequential : describe.skip;
+const describeDatabase = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 describeDatabase("merge wait disposition repair", () => {
   let db: Db;

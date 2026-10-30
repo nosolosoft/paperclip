@@ -1,5 +1,6 @@
 import express from "express";
 import request from "supertest";
+import { sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
@@ -62,6 +63,12 @@ vi.mock("../services/workspace-runtime.js", async (importActual) => {
   };
 });
 
+vi.mock("../services/authorization.js", async (importActual) => ({
+  ...await importActual<typeof import("../services/authorization.js")>(),
+  executionWorkspaceReadSqlCondition: async () => sql<boolean>`true`,
+  canActorReadExecutionWorkspace: async () => true,
+}));
+
 function createApp() {
   const app = express();
   app.use(express.json());
@@ -92,7 +99,7 @@ const activeWorkspace = {
   cwd: "/tmp/worktrees/workspace-1",
 };
 
-describe.sequential("execution workspace git_worktree close route", () => {
+describe("execution workspace git_worktree close route", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockAccessService.decide.mockResolvedValue({

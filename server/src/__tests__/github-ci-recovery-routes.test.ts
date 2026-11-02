@@ -440,6 +440,77 @@ describeEmbeddedPostgres("authenticated GitHub CI recovery routes", () => {
     ]));
   });
 
+  it("resolves a stale CI action when the same PR passes on a newer head", async () => {
+    const company = await seedCompany();
+    const { app, enqueueWakeup } = createApp(db, {
+      type: "board",
+      source: "local_implicit",
+      userId: "local-board",
+    });
+    const failedReport = {
+      issueId: company.issueId,
+      prUrl: "https://github.com/acme/app/pull/42",
+      repository: "acme/app",
+      prNumber: 42,
+      headSha: "e".repeat(40),
+      fingerprint: "old-failure",
+      disposition: "failed",
+    };
+
+    const failed = await request(app)
+      .post(`/api/companies/${company.companyId}/github-ci/reports`)
+      .send(failedReport);
+    const passed = await request(app)
+      .post(`/api/companies/${company.companyId}/github-ci/reports`)
+      .send({ ...failedReport, headSha: "f".repeat(40), fingerprint: "green", disposition: "passed" });
+
+    expect(failed.status).toBe(201);
+    expect(passed.status).toBe(200);
+    expect(passed.body.outcome).toBe("resolved");
+    expect(passed.body.recoveryAction.status).toBe("resolved");
+    expect(passed.body.recoveryAction.resolutionNote).toContain("newer head");
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a CI action active when a passed report names another PR", async () => {
+    const company = await seedCompany();
+    const { app } = createApp(db, {
+      type: "board",
+      source: "local_implicit",
+      userId: "local-board",
+    });
+    const failedReport = {
+      issueId: company.issueId,
+      prUrl: "https://github.com/acme/app/pull/42",
+      repository: "acme/app",
+      prNumber: 42,
+      headSha: "e".repeat(40),
+      fingerprint: "pr42-failure",
+      disposition: "failed",
+    };
+
+    const failed = await request(app)
+      .post(`/api/companies/${company.companyId}/github-ci/reports`)
+      .send(failedReport);
+    const passed = await request(app)
+      .post(`/api/companies/${company.companyId}/github-ci/reports`)
+      .send({
+        ...failedReport,
+        prUrl: "https://github.com/acme/app/pull/43",
+        prNumber: 43,
+        headSha: "f".repeat(40),
+        disposition: "passed",
+      });
+
+    expect(failed.status).toBe(201);
+    expect([409, 422]).toContain(passed.status);
+    expect(["github_ci_recovery_unmatched", "github_ci_candidate_not_found"]).toContain(passed.body.code);
+    const actions = await db.select().from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, company.companyId), eq(issueRecoveryActions.sourceIssueId, company.issueId)));
+    expect(actions).toHaveLength(1);
+    expect(actions[0]?.status).toBe("active");
+  });
+
   it("resolves a matching passed report without requiring an invokable owner", async () => {
     const company = await seedCompany();
     const { app, enqueueWakeup } = createApp(db, {

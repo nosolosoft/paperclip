@@ -177,6 +177,15 @@ function isUniqueRecoveryActionConflict(error: unknown): boolean {
   return false;
 }
 
+function sameGithubPullRequest(
+  a: Record<string, unknown> | undefined,
+  b: Record<string, unknown> | undefined,
+): boolean {
+  const repoA = typeof a?.repository === "string" ? a.repository.toLowerCase() : null;
+  const repoB = typeof b?.repository === "string" ? b.repository.toLowerCase() : null;
+  return repoA !== null && repoA === repoB && typeof a?.prNumber === "number" && a.prNumber === b?.prNumber;
+}
+
 export function issueRecoveryActionService(db: Db) {
   const upsertQueues = new Map<string, Promise<void>>();
 
@@ -610,18 +619,27 @@ export function issueRecoveryActionService(db: Db) {
         const sameReport = existing &&
           existing.fingerprint === input.fingerprint &&
           existing.evidence.headSha === input.headSha;
+        // The PR moved to a newer head that passes: the failure recorded for the
+        // older head no longer describes the PR, so it must not keep owning the
+        // issue lifecycle.
+        const supersededByPassingHead = input.disposition === "passed" &&
+          existing?.kind === "github_ci_failure" &&
+          existing.evidence.headSha !== input.headSha &&
+          sameGithubPullRequest(existing.evidence, input.evidence);
         if (input.disposition === "passed") {
-          if (!sameReport || !existing) return { kind: "unmatched", action: null };
+          if (!existing || (!sameReport && !supersededByPassingHead)) return { kind: "unmatched", action: null };
           const resolved = await resolveActiveForIssue({
             companyId: input.companyId,
             sourceIssueId: input.sourceIssueId,
             actionId: existing.id,
             kind: "github_ci_failure",
             cause: "github_ci_failure",
-            fingerprint: input.fingerprint,
+            fingerprint: existing.fingerprint,
             status: "resolved",
             outcome: "restored",
-            resolutionNote: input.resolutionNote ?? `GitHub CI passed for head ${input.headSha}.`,
+            resolutionNote: input.resolutionNote ?? (supersededByPassingHead
+              ? `GitHub CI passed for newer head ${input.headSha}; superseded failing head ${String(existing.evidence.headSha)}.`
+              : `GitHub CI passed for head ${input.headSha}.`),
           }, tx);
           return resolved ? { kind: "resolved", action: resolved } : { kind: "unmatched", action: null };
         }

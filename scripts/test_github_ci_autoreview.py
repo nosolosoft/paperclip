@@ -178,6 +178,29 @@ class PaperclipClientTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     MODULE.parse_pr_url(url)
 
+    def test_paperclip_qa_status_is_not_a_ci_failure(self) -> None:
+        pr_url = "https://github.com/acme/app/pull/42"
+        qa_failure = {"context": "paperclip/qa", "state": "FAILURE", "targetUrl": ""}
+        green_build = {"name": "build", "conclusion": "SUCCESS", "status": "COMPLETED"}
+        with mock.patch.object(MODULE, "get_pr_checks", return_value={
+            "headRefOid": "a" * 40,
+            "url": pr_url,
+            "statusCheckRollup": [qa_failure, green_build],
+        }):
+            analysis = MODULE.analyze_pr(pr_url)
+        self.assertEqual(analysis["decision"], "green_or_no_failed_checks")
+        self.assertEqual(analysis["failed_checks"], [])
+
+        red_build = {"name": "build", "conclusion": "FAILURE", "status": "COMPLETED"}
+        with mock.patch.object(MODULE, "get_pr_checks", return_value={
+            "headRefOid": "a" * 40,
+            "url": pr_url,
+            "statusCheckRollup": [qa_failure, red_build],
+        }), mock.patch.object(MODULE, "fetch_check_log", return_value=None):
+            analysis = MODULE.analyze_pr(pr_url)
+        self.assertEqual(analysis["decision"], "autoreview_required")
+        self.assertEqual([f["check"]["job_name"] for f in analysis["failed_checks"]], ["build"])
+
     def setUp(self) -> None:
         self.config = MODULE.PaperclipConfig(
             api_base="https://paperclip.test",

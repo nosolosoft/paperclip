@@ -76,6 +76,27 @@ export function dispositionRepairDelayMs(attempt: number, fingerprint: string) {
   );
 }
 
+/**
+ * A pending execution stage waits on its current participant. Outside
+ * in_review (review-path recovery owns pathless reviews there), a stage whose
+ * participant is the assignee agent itself has nobody else to wake it, so it
+ * is not a durable waiting path.
+ */
+export function isExecutionStageDurableWait(issue: {
+  status: string;
+  assigneeAgentId: string | null;
+  executionState: unknown;
+}): boolean {
+  const state = parseIssueExecutionState(issue.executionState);
+  if (state?.status !== "pending") return false;
+  const participant = state.currentParticipant;
+  return !(
+    issue.status !== "in_review" &&
+    participant?.type === "agent" &&
+    participant.agentId === issue.assigneeAgentId
+  );
+}
+
 export async function collectDispositionRepairSourceState(
   db: Db,
   input: {
@@ -189,8 +210,8 @@ export async function collectDispositionRepairSourceState(
         ),
     ]);
 
-  const pendingExecutionState = parseIssueExecutionState(issue.executionState);
   const pendingInteraction = interactions.some((row) => row.status === "pending");
+  const executionStageWait = isExecutionStageDurableWait(issue);
   const pendingApproval = linkedApprovals.some((row) =>
     row.status === "pending" || row.status === "revision_requested",
   );
@@ -202,7 +223,7 @@ export async function collectDispositionRepairSourceState(
       ? "blocker"
       : issue.monitorNextCheckAt && issue.monitorNextCheckAt.getTime() > Date.now()
         ? "monitor"
-        : pendingExecutionState?.status === "pending"
+        : executionStageWait
           ? "execution_stage"
           : pendingInteraction
             ? "interaction"

@@ -94,4 +94,45 @@ describeDatabase("merge wait disposition repair", () => {
     const notBlocked = await collectDispositionRepairSourceState(db, { issue: { ...issue!, status: "todo" } });
     expect(notBlocked.durablePathReason).toBeNull();
   });
+
+  it("does not treat a pending review stage owned only by the idle assignee as durable", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Pending stage", issuePrefix: "PRS" });
+    const [issue] = await db.insert(issues).values({
+      companyId, title: "Review stalled", status: "in_progress",
+    }).returning();
+    const qaId = randomUUID();
+    const executionState = {
+      status: "pending",
+      monitor: null,
+      qaVerdict: null,
+      qaEvidence: null,
+      reviewRequest: null,
+      currentStageId: randomUUID(),
+      lastDecisionId: null,
+      returnAssignee: { type: "agent", userId: null, agentId: randomUUID() },
+      currentStageType: "review",
+      completedStageIds: [],
+      currentStageIndex: 0,
+      currentParticipant: { type: "agent", userId: null, agentId: qaId },
+      lastDecisionOutcome: null,
+      changesRequestedCount: 0,
+    };
+
+    const selfWait = await collectDispositionRepairSourceState(db, {
+      issue: { ...issue!, assigneeAgentId: qaId, executionState },
+    });
+    expect(selfWait.durablePathReason).toBeNull();
+    expect(selfWait.hasDurableWaitingPath).toBe(false);
+
+    const otherParticipant = await collectDispositionRepairSourceState(db, {
+      issue: { ...issue!, assigneeAgentId: randomUUID(), executionState },
+    });
+    expect(otherParticipant.durablePathReason).toBe("execution_stage");
+
+    const inReview = await collectDispositionRepairSourceState(db, {
+      issue: { ...issue!, status: "in_review", assigneeAgentId: qaId, executionState },
+    });
+    expect(inReview.durablePathReason).toBe("execution_stage");
+  });
 });

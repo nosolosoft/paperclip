@@ -43,6 +43,9 @@ FAILURE_CHECK_CONCLUSIONS = {
     "STARTUP_FAILURE",
     "STALE",
 }
+# Paperclip's own QA merge-gate status. Paperclip routes its failures
+# (merge conflicts, integration checks) itself; it is not PR CI.
+PAPERCLIP_QA_STATUS_CONTEXT = "paperclip/qa"
 
 GITHUB_LOG_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
 GITHUB_PR_URL_RE = re.compile(
@@ -461,6 +464,8 @@ def analyze_pr(pr_url: str) -> dict[str, Any]:
     checks = pr.get("statusCheckRollup") or []
 
     for check in checks:
+        if (check.get("name") or check.get("context")) == PAPERCLIP_QA_STATUS_CONTEXT:
+            continue
         conclusion = str(check.get("conclusion") or check.get("state") or "").upper()
         status = str(check.get("status") or "").upper()
         if conclusion not in FAILURE_CHECK_CONCLUSIONS and status not in FAILURE_CHECK_CONCLUSIONS:

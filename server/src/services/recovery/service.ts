@@ -152,6 +152,7 @@ import {
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
   isExecutionStageDurableWait,
 } from "./disposition-repair.js";
+import { classifyIssueWakeAgent } from "../../modules/wake-queue/domain/eligibility.js";
 import {
   createActiveRunWatchdog,
   WatchdogDecisionApplicationError,
@@ -3923,6 +3924,24 @@ export function recoveryService(
       persistedAttempt,
       historicalAttempt,
     );
+    // A review-only owner (QA) is never woken for a todo/in_progress issue
+    // (wake eligibility requires in_review), so a repair wake would be skipped
+    // and the issue would stall silently. Hand it to the board instead.
+    if (
+      ownerAgent && ownerInvokable && !budgetBlocked &&
+      (current.status === "todo" || current.status === "in_progress") &&
+      classifyIssueWakeAgent(ownerAgent).isReviewOnly
+    ) {
+      const escalated = await escalateDispositionRepair({
+        issue: current,
+        latestRun,
+        fingerprint: state.fingerprint,
+        attemptCount: sameFingerprintAttempt,
+        terminalReason: "review_only_owner_outside_in_review",
+        legacyEpisode: episode,
+      });
+      return escalated ? "escalated" : "skipped";
+    }
     if (episode && (!ownerInvokable || budgetBlocked)) return "skipped";
     if (!ownerInvokable || budgetBlocked) {
       const escalated = await escalateDispositionRepair({

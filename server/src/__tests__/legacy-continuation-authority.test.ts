@@ -45,6 +45,24 @@ describe("legacy continuation persisted authority", () => {
     const repair = (await f.runs()).find(r => r.id !== f.runId)!;
     expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } });
   });
+  it("escalates to the board instead of waking a QA owner on an in-progress review it left pending", async () => {
+    const f = await fixture();
+    await db.update(agents).set({ name: "QA", role: "qa" }).where(eq(agents.id, f.agentId));
+    await db.update(issues).set({ executionState: {
+      status: "pending", currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: f.agentId, userId: null },
+      returnAssignee: { type: "agent", agentId: randomUUID(), userId: null },
+      completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+    } }).where(eq(issues.id, f.issueId));
+    expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("escalated");
+    expect(await f.runs()).toHaveLength(1);
+    expect((await f.actions()).find(a => a.status === "active")).toMatchObject({
+      ownerType: "board",
+      evidence: expect.objectContaining({ terminalReason: "review_only_owner_outside_in_review" }),
+    });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(issue).toMatchObject({ status: "blocked", assigneeAgentId: f.agentId });
+  });
   it("does not roll back the ledger when a fast repair finishes before enqueue returns", async () => {
     const f = await fixture();
     await f.createRecovery(async first => {

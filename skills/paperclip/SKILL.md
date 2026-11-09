@@ -251,6 +251,21 @@ MD
 
 Status values: `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled`. Priority values: `critical`, `high`, `medium`, `low`. Other updatable fields: `title`, `description`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`, `blockedByIssueIds`.
 
+### Screenshots on GitHub PRs
+
+When close-out criteria ask for screenshots "on the PR" / "adjuntas al PR", attach them yourself; this is never a reason to block or to wait for the owner. Do not use gists, do not commit images to the PR branch, and do not ask for extra `gh` scopes.
+
+1. Inspect every image first. If coordinates, emails, names, tokens, or other personal data are visible, retake the screenshot (crop, mask, or use neutral test data) before uploading.
+2. Run the helper (needs only the `repo` scope already used to open the PR):
+
+```bash
+bash "$paperclip_skill_dir/scripts/paperclip-pr-screenshots.sh" \
+  --repo owner/name --pr 120 --caption "Verificación en navegador" \
+  shot-390x844.png shot-1440x900.png
+```
+
+It stores the images on the parentless `paperclip-pr-assets` branch (never merged, no PR CI) under `pr-<N>/<head-sha7>/`, posts one PR comment embedding them with commit-pinned URLs (they render in private repos for readers with access), and prints the comment URL. Cite that URL in your handoff comment and continue to `in_review` in the same heartbeat. If the PR head changes and the criteria require fresh screenshots, rerun it for the new head.
+
 ### Status Quick Guide
 
 - `backlog` — parked/unscheduled, not something you're about to start this heartbeat.

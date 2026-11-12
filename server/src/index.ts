@@ -107,6 +107,7 @@ import {
   createProductionLoginSessionReaperRuntime,
 } from "./services/device-login-reaper.js";
 import { createProductionSetupTokenReaper } from "./services/setup-token-reaper.js";
+import { createProductionTerminalIssueProcessReaper } from "./services/terminal-issue-process-reaper.js";
 import { localAiLoginService } from "./services/local-ai-login.js";
 import { resolveWorktreeRunExecutionActivationState } from "./services/instance-settings.js";
 import {
@@ -1542,6 +1543,34 @@ async function startServerWithDatabaseTeardown(
         }));
     };
 
+    // Terminates the processes that an agent run left behind (dev servers,
+    // headless browsers) once their issue is terminal. Such a process otherwise
+    // keeps its memory indefinitely and makes the workspace reaper defer the
+    // worktree. It follows the workspace reaper opt-in: without it, the sweep
+    // only logs what it would terminate.
+    const terminalIssueProcessReaper = createProductionTerminalIssueProcessReaper({
+      db: db as any,
+      terminateEnabled: config.workspaceReaperDeleteEnabled,
+    });
+    const terminalIssueProcessSweepIntervalMs = 5 * 60 * 1000;
+    let lastTerminalIssueProcessSweepAt = 0;
+    let terminalIssueProcessSweepInFlight = false;
+    const scheduleTerminalIssueProcessSweep = () => {
+      if (isIdleTaskDrainActive() || heartbeatSchedulerStopped || terminalIssueProcessSweepInFlight) return;
+      if (Date.now() - lastTerminalIssueProcessSweepAt < terminalIssueProcessSweepIntervalMs) return;
+      lastTerminalIssueProcessSweepAt = Date.now();
+      terminalIssueProcessSweepInFlight = true;
+      trackHeartbeatSchedulerWork(terminalIssueProcessReaper
+        .sweep()
+        .then((result) => {
+          if (result.terminated > 0) logger.info(result, "terminal issue process reaper terminated leftover processes");
+        })
+        .catch((err) => {
+          logger.error({ err }, "terminal issue process reaper failed");
+        })
+        .finally(() => { terminalIssueProcessSweepInFlight = false; }));
+    };
+
     // The restart-safe cleanup backstop for adapter login sessions. The
     // in-process five-minute timer stays the primary control. This reaper runs
     // on startup and on the scheduler interval. It deletes the login sandbox for
@@ -1853,6 +1882,7 @@ async function startServerWithDatabaseTeardown(
         scheduleGitHubConnectionEventPoll();
         scheduleGitHubConnectionContinuitySweep();
         scheduleTerminalWorkspaceSweep();
+        scheduleTerminalIssueProcessSweep();
         scheduleAdapterLoginReaperSweep();
         scheduleSetupTokenReaperSweep();
         scheduleEnvironmentLeaseCleanupSweep();

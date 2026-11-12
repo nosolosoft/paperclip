@@ -1931,7 +1931,12 @@ Environment overrides:
   back to the default.
 - `PAPERCLIP_WORKSPACE_REAPER_DELETE_ENABLED=true|false` opts in to the reaper
   deleting worktrees and branches. The default is `false`: no deletion happens
-  until you set this to `true`.
+  until you set this to `true`. The same opt-in lets the server terminate the
+  processes that an agent run left behind (a dev server, a headless browser)
+  once their issue has been `done` or `cancelled` for one hour and has no live
+  run. The server finds them by the `PAPERCLIP_TASK_ID` in their start
+  environment, so this is Linux only. Without the opt-in, the server only logs
+  the processes it would terminate.
 
 Without `PAPERCLIP_DB_BACKUP_ALERT_FILE`, health checks look for
 `db-backup-to-s3.failure` in the backup directory, beside the backup directory,

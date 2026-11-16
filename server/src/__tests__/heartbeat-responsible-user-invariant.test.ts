@@ -1,3 +1,4 @@
+import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import {
   agentRuntimeState,
   agentWakeupRequests,
   companies,
+  authUsers,
   companyMemberships,
   companySkills,
   createDb,
@@ -93,12 +95,12 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     const baseExecute = mockAdapterExecute.getMockImplementation()!;
     mockAdapterExecute.mockImplementation(async (...args: unknown[]) => {
       const context = (args[0] as { context?: Record<string, unknown> } | undefined)?.context;
-      if (context?.wakeReason === "issue_disposition_repair" && typeof context.issueId === "string") {
+      if ((context?.wakeReason === "issue_disposition_repair" || context?.wakeReason === "finish_successful_run_handoff") && typeof context.issueId === "string") {
         await db.update(issues).set({ status: "done" }).where(eq(issues.id, context.issueId));
       }
       return baseExecute();
     });
-  }, 20_000);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
     mockAdapterExecute.mockClear();
@@ -121,6 +123,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     await db.delete(companySkills);
     await db.delete(companyMemberships);
     await db.delete(companies);
+    await db.delete(authUsers);
   });
 
   afterAll(async () => {
@@ -137,6 +140,10 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       name: "Paperclip",
       issuePrefix: `R${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       defaultResponsibleUserId: ownerUserId,
+    });
+    await db.insert(authUsers).values({
+      id: ownerUserId, name: "Company owner", email: `${ownerUserId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date(),
     });
     await db.insert(companyMemberships).values({
       companyId,
@@ -184,6 +191,10 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
   it("dispatches an interrupted queue under the clicking operator through the real startup path", async () => {
     const { companyId, agentId, ownerUserId } = await seedCompany();
     const operatorId = `operator-${randomUUID()}`, issueId = randomUUID(), commentId = randomUUID(), queueId = randomUUID();
+    await db.insert(authUsers).values({
+      id: operatorId, name: "Clicking operator", email: `${operatorId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: operatorId,
       membershipRole: "operator", status: "active" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Interrupted queue", status: "todo",
@@ -213,6 +224,10 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
   it("keeps a board manual wake under its caller even when it adopts someone else's queue", async () => {
     const { companyId, agentId, ownerUserId } = await seedCompany();
     const operatorId = `operator-${randomUUID()}`, issueId = randomUUID(), commentId = randomUUID(), queueId = randomUUID();
+    await db.insert(authUsers).values({
+      id: operatorId, name: "Clicking operator", email: `${operatorId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: operatorId,
       membershipRole: "operator", status: "active" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Manual wake", status: "todo",
@@ -229,6 +244,8 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     const completed = await waitForRun(db, run!.id);
     expect(completed).toMatchObject({ status: "succeeded", responsibleUserId: operatorId });
     expect(completed?.contextSnapshot?.wakeCommentIds).toEqual([commentId]);
+    expect(completed?.contextSnapshot?.queuedCommentSourceWakeIds).toEqual([queueId]);
+    expect(completed?.wakeupRequestId).not.toBe(queueId);
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     expect((await db.select().from(heartbeatRuns)).every(row => row.responsibleUserId === operatorId)).toBe(true);
   });
@@ -236,6 +253,10 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
   it("keeps the clicking user when a manual wake merges into an older deferred receipt", async () => {
     const { companyId, agentId, ownerUserId } = await seedCompany();
     const operatorId = `operator-${randomUUID()}`, issueId = randomUUID(), commentId = randomUUID(), queueId = randomUUID();
+    await db.insert(authUsers).values({
+      id: operatorId, name: "Clicking operator", email: `${operatorId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: operatorId,
       membershipRole: "operator", status: "active" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Deferred manual wake", status: "todo",
@@ -273,6 +294,10 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
   it("starts an unscoped manual wake with its own user instead of joining another user's run", async () => {
     const { companyId, agentId, ownerUserId } = await seedCompany();
     const operatorId = `operator-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: operatorId, name: "Clicking operator", email: `${operatorId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: operatorId,
       membershipRole: "operator", status: "active" });
     let finish!: () => void;
@@ -321,6 +346,8 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     const { companyId, agentId } = await seedCompany();
     const issueResponsibleUserId = `issue-owner-${randomUUID()}`;
     const commenterUserId = `commenter-${randomUUID()}`;
+    await db.insert(authUsers).values([issueResponsibleUserId, commenterUserId].map(id => ({ id, name: "Fixture user", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() })));
+    await db.insert(companyMemberships).values([issueResponsibleUserId, commenterUserId].map(principalId => ({ companyId, principalType: "user" as const, principalId, status: "active", membershipRole: "member" })));
     const issueId = randomUUID();
     await db.insert(issues).values({
       id: issueId,
@@ -358,12 +385,15 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     const runs = await db.select().from(heartbeatRuns);
     const handoffs = runs.filter((run) => !sourceRunIds.includes(run.id));
     expect(handoffs).toHaveLength(3);
+    // Fork: engineer agents own the successful-run disposition contract, so the
+    // bounded repair is a finish_successful_run_handoff wake linked by sourceRunId
+    // rather than upstream's issue_disposition_repair retry linked by retryOfRunId.
     expect(
-      handoffs.map((run) => run.contextSnapshot?.retryOfRunId).sort(),
+      handoffs.map((run) => run.contextSnapshot?.sourceRunId).sort(),
     ).toEqual(sourceRunIds.sort());
     for (const handoff of handoffs) {
       expect(handoff.contextSnapshot?.wakeReason).toBe(
-        "issue_disposition_repair",
+        "finish_successful_run_handoff",
       );
       expect(handoff.responsibleUserId).toBe(issueResponsibleUserId);
       expect(handoff.status).toBe("succeeded");
@@ -377,6 +407,8 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       const { companyId, agentId } = await seedCompany();
       const issueResponsibleUserId = `issue-owner-${randomUUID()}`;
       const commenterUserId = `commenter-${randomUUID()}`;
+      await db.insert(authUsers).values([issueResponsibleUserId, commenterUserId].map(id => ({ id, name: "Fixture user", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() })));
+      await db.insert(companyMemberships).values([issueResponsibleUserId, commenterUserId].map(principalId => ({ companyId, principalType: "user" as const, principalId, status: "active", membershipRole: "member" })));
       const issueId = randomUUID();
       const commentId = randomUUID();
       await db.insert(issues).values({

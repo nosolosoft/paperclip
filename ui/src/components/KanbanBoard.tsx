@@ -30,6 +30,7 @@ import { cn } from "../lib/utils";
 import { pickTextColorForPillBg } from "../lib/color-contrast";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { HorizontalScrollViewport } from "./HorizontalScrollViewport";
 
 export const KANBAN_BOARD_HIGH_VOLUME_THRESHOLD = 100;
 export const KANBAN_COLUMN_PAGE_SIZE_OPTIONS = [10, 25, 50] as const;
@@ -148,15 +149,20 @@ interface Agent {
   name: string;
 }
 
+type ProjectById = ReadonlyMap<string, { name: string; color: string | null }>;
+const EMPTY_PROJECT_BY_ID: ProjectById = new Map();
+
 interface KanbanBoardProps {
   issues: Issue[];
-  projectById: ReadonlyMap<string, { name: string; color: string | null }>;
+  projectById?: ProjectById;
   agents?: Agent[];
   liveIssueIds?: Set<string>;
   compactCards?: boolean;
   collapsedStatuses?: string[];
   initialVisibleCount?: number;
   revealIncrement?: number;
+  /** Proposed clipping indicators, with a single horizontal scroll owner. */
+  showOverflowFades?: boolean;
   onUpdateIssue: (id: string, data: Record<string, unknown>) => void;
 }
 
@@ -177,7 +183,7 @@ function KanbanColumn({
 }: {
   status: IssueStatus;
   issues: Issue[];
-  projectById: KanbanBoardProps["projectById"];
+  projectById: ProjectById;
   agents?: Agent[];
   liveIssueIds?: Set<string>;
   subtreeLiveCounts?: ReadonlyMap<string, number>;
@@ -285,7 +291,7 @@ function KanbanCard({
   className,
 }: {
   issue: Issue;
-  projectById: KanbanBoardProps["projectById"];
+  projectById: ProjectById;
   agents?: Agent[];
   isLive?: boolean;
   subtreeLiveCount?: number;
@@ -410,13 +416,14 @@ function KanbanCard({
 
 export function KanbanBoard({
   issues,
-  projectById,
+  projectById = EMPTY_PROJECT_BY_ID,
   agents,
   liveIssueIds,
   compactCards = false,
   collapsedStatuses = [],
   initialVisibleCount = KANBAN_COLUMN_INITIAL_VISIBLE_LIMIT,
   revealIncrement = KANBAN_COLUMN_REVEAL_INCREMENT,
+  showOverflowFades = false,
   onUpdateIssue,
 }: KanbanBoardProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -481,6 +488,29 @@ export function KanbanBoard({
     // Could be used for visual feedback; keeping simple for now
   }
 
+  const columns = boardStatuses.map((status) => (
+    <KanbanColumn
+      key={status}
+      status={status}
+      issues={columnIssues[status] ?? []}
+      projectById={projectById}
+      agents={agents}
+      liveIssueIds={liveIssueIds}
+      subtreeLiveCounts={subtreeLiveCounts}
+      compactCards={compactCards}
+      // Compact mode also collapses empty lanes to labeled rails.
+      collapsed={collapsedStatusSet.has(status) || (collapsedStatusSet.size > 0 && columnIssues[status].length === 0)}
+      visibleCount={visibleCountByStatus[status] ?? initialVisibleCount}
+      revealIncrement={revealIncrement}
+      onShowMore={() => {
+        setVisibleState((current) => {
+          const counts = current.paginationKey === paginationKey ? current.counts : {};
+          return { paginationKey, counts: { ...counts, [status]: (counts[status] ?? initialVisibleCount) + revealIncrement } };
+        });
+      }}
+    />
+  ));
+
   return (
     <DndContext
       sensors={sensors}
@@ -488,38 +518,9 @@ export function KanbanBoard({
       onDragOver={handleDragOver}
       onDragEnd={handleDragEnd}
     >
-      <div className="flex gap-3 overflow-x-auto pb-4 -mx-2 px-2">
-        {boardStatuses.map((status) => (
-          <KanbanColumn
-            key={status}
-            status={status}
-            issues={columnIssues[status] ?? []}
-            projectById={projectById}
-            agents={agents}
-            liveIssueIds={liveIssueIds}
-            subtreeLiveCounts={subtreeLiveCounts}
-            compactCards={compactCards}
-            // Compact mode (any lane explicitly collapsed) also collapses
-            // empty lanes to the same labeled rail, so an empty In Progress
-            // reads like the other rails instead of a lone expanded column.
-            collapsed={collapsedStatusSet.has(status) || (collapsedStatusSet.size > 0 && columnIssues[status].length === 0)}
-            visibleCount={visibleCountByStatus[status] ?? initialVisibleCount}
-            revealIncrement={revealIncrement}
-            onShowMore={() => {
-              setVisibleState((current) => {
-                const counts = current.paginationKey === paginationKey ? current.counts : {};
-                return {
-                  paginationKey,
-                  counts: {
-                    ...counts,
-                    [status]: (counts[status] ?? initialVisibleCount) + revealIncrement,
-                  },
-                };
-              });
-            }}
-          />
-        ))}
-      </div>
+      {showOverflowFades
+        ? <HorizontalScrollViewport label="Task board columns" contentClassName="flex gap-3 pb-4 px-2">{columns}</HorizontalScrollViewport>
+        : <div className="flex gap-3 overflow-x-auto pb-4 -mx-2 px-2">{columns}</div>}
       <DragOverlay>
         {activeIssue ? (
           <KanbanCard issue={activeIssue} projectById={projectById} agents={agents} isOverlay compact={compactCards} />

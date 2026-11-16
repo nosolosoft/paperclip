@@ -247,8 +247,8 @@ export async function buildMcpInventory(repoRoot) {
 
 export function validateInventories(inventories) {
   const errors = [];
-  // 163 = upstream's 162 skill headings plus the fork's "PR merge approval" section.
-  const expectedCounts = { capabilities: 163, evaluations: 106, legacyMcpAliases: 42 };
+  // 168 = upstream's 166 skill headings plus the fork's "PR merge approval" and "Screenshots on GitHub PRs" sections.
+  const expectedCounts = { capabilities: 168, evaluations: 106, legacyMcpAliases: 42 };
   const normativeNames = ["capabilities", "evaluations"];
   const normativeRows = new Map();
   const globalNormativeIds = new Set();

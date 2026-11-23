@@ -458,6 +458,7 @@ def load_state():
 
 
 def atomic_write(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + '.tmp'
     with open(tmp, 'w') as f:
         json.dump(obj, f, ensure_ascii=False, indent=1)

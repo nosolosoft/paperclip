@@ -58,6 +58,7 @@ CAPS = ('unblock', 'merge', 'return', 'cancelRun', 'decisionApply')
 SECRET_KEY_RE = re.compile(r'(?i)TOKEN|KEY|SECRET')
 RETURN_STUCK_HOURS = 24
 DECISION_UNAPPLIED_MIN = 30
+APPROVAL_MAX_AGE = 72 * 3600
 PATCH_FIELDS = ('status', 'assigneeAgentId', 'comment', 'unblockDescriptor')
 ACTION_FIELDS = ('issueId', 'patch', 'expect')
 INTERACTION_KIND = 'ask_user_questions'
@@ -138,11 +139,15 @@ def load_config():
 
 
 def capabilities(cfg):
-    """Capacidades act por acción. Con modo distinto de act, todas false; con act, true salvo que `capabilities` diga false."""
+    """Capacidades act por acción. Con modo distinto de act, todas false; con act, true salvo que `capabilities` diga false.
+    `merge` es triestado: false | 'approval' (por defecto) | 'auto' (true = 'auto')."""
     if cfg.get('mode') != 'act':
         return {c: False for c in CAPS}
     given = cfg.get('capabilities') or {}
-    return {c: bool(given.get(c, True)) for c in CAPS}
+    caps = {c: bool(given.get(c, True)) for c in CAPS if c != 'merge'}
+    m = given.get('merge', 'approval')
+    caps['merge'] = 'auto' if m is True or m == 'auto' else ('approval' if m == 'approval' else False)
+    return caps
 
 
 def effective_caps(cfg, state):
@@ -282,7 +287,8 @@ def snapshot(cfg, watch_ids=()):
     decided = [(r[0], r[1], int(r[2])) for r in q(f"""/*decided*/ select d.id::text, coalesce(d.metadata->>'identifier', i.identifier, ''),
                    extract(epoch from d.decided_at)::bigint
                  from decisions d left join issues i on i.id = d.origin_issue_id
-                 where d.company_id='{co}' and d.origin_agent_id='{ceo}' and d.rule_key='ceo.owner_action'
+                 where d.company_id='{co}' and d.origin_agent_id='{ceo}'
+                   and (d.rule_key='ceo.owner_action' or (d.rule_key='ceo.merge_approval' and d.chosen_option_id='merge'))
                    and d.status='decided' and d.decided_at is not null and d.decided_at > now() - interval '7 days'""")]
     return dict(issues=issues, busy=busy, blockers=blockers, interactions=interactions, longRuns=long_runs,
                 mergeEpoch=merge_epoch, standing=standing, configRevs=cfg_revs, qaWatch=qa_watch,
@@ -774,18 +780,25 @@ def last_verdict(acks, issue_id):
 
 
 def stale_decisions(rows, state):
-    """rows: [(id, identifier, issueId, heads, issueStatus)] de decisiones abiertas ceo.merge_ready.
-    Las tareas ya `done` se dejan: caducan solas (target_completed) y cuentan como acuerdo."""
+    """rows: [(id, identifier, issueId, heads, issueStatus[, ruleKey])] de decisiones abiertas ceo.merge_ready / ceo.merge_approval.
+    Las tareas ya `done` se dejan: caducan solas (target_completed) y cuentan como acuerdo.
+    Una aprobación (un solo head) es obsoleta si su head ya no es uno de los heads vigentes de la señal."""
     cur = {}
     for k, e in (state.get('signals') or {}).items():
         if e['kind'] == 'merge':
             cur.setdefault(e['issueId'], set()).update(e['detail']['heads'])
     res = []
-    for did, ident, iid, heads, istatus in rows:
+    for row in rows:
+        did, ident, iid, heads, istatus = row[:5]
+        rule = row[5] if len(row) > 5 else 'ceo.merge_ready'
         if istatus == 'done':
             continue
         have = {h for h in (heads or '').split(',') if h}
-        if iid not in cur or cur[iid] != have:
+        if rule == 'ceo.merge_approval':
+            stale = iid not in cur or not have <= cur[iid]
+        else:
+            stale = iid not in cur or cur[iid] != have
+        if stale:
             res.append(dict(id=did, identifier=ident))
     return res
 
@@ -809,11 +822,11 @@ def cmd_pending(args):
     res = dict(mode=st.get('mode'), capabilities=effective_caps(cfg, st), route=route,
                remaining=max(0, len(pend) - limit), signals=sigs)
     if route == 'merge':
-        rows = q(f"""select d.id::text, coalesce(i.identifier,''), coalesce(d.metadata->>'issueId',''), coalesce(d.metadata->>'heads',''),
-                            coalesce(i.status,'')
+        rows = q(f"""select d.id::text, coalesce(i.identifier,''), coalesce(d.metadata->>'issueId',''),
+                            coalesce(d.metadata->>'heads', d.metadata->>'head', ''), coalesce(i.status,''), d.rule_key
                      from decisions d left join issues i on i.id::text = d.metadata->>'issueId'
                      where d.company_id='{cfg['companyId']}' and d.status='open'
-                       and d.origin_agent_id='{cfg['ceoAgentId']}' and d.rule_key='ceo.merge_ready'""")
+                       and d.origin_agent_id='{cfg['ceoAgentId']}' and d.rule_key in ('ceo.merge_ready','ceo.merge_approval')""")
         res['staleDecisions'] = stale_decisions(rows, st)
     out(res)
     return 0
@@ -1053,8 +1066,14 @@ def view_pr(repo, num):
 def cmd_merge(args):
     cfg = load_config()
     co = cfg['companyId']
-    if not act_mode_ok(cfg, 'merge'):
+    mcap = effective_caps(cfg, load_state())['merge']
+    if not mcap:
         return fail_return('capacidad merge no activa (modo efectivo act y capabilities.merge)')
+    approved = args.approved_decision
+    if approved and not UUID_RE.match(approved):
+        return fail_return('--approved-decision inválido')
+    if mcap == 'approval' and not approved:
+        return fail_return('capabilities.merge=approval: hace falta --approved-decision de una Decisión ceo.merge_approval elegida por el propietario')
     if not SHA_RE.match(args.head or ''):
         return fail_return('--head debe ser un sha de 40 caracteres')
     if not re.match(r'^[A-Z]+-\d+$', args.identifier):
@@ -1084,12 +1103,27 @@ def cmd_merge(args):
                                 and default_ref is not null and default_ref <> '' and repo_url ilike '%{repo}%'""") if r[0]}
     if not refs:
         return fail_return(f'no se puede determinar la rama base (defaultRef) del repo {repo} en los workspaces del proyecto')
-    if q(f"""/*hold*/ select 1 from decisions where company_id='{co}' and rule_key='ceo.merge_ready' and chosen_option_id='hold'
-             and metadata->>'issueId'='{iid}' and (',' || coalesce(metadata->>'heads','') || ',') like '%,{args.head},%'"""):
-        return fail_return('el propietario eligió «No mergear todavía» (hold) para este head')
+    if q(f"""/*hold*/ select 1 from decisions where company_id='{co}' and rule_key in ('ceo.merge_ready','ceo.merge_approval')
+             and chosen_option_id='hold'
+             and metadata->>'issueId'='{iid}' and (',' || coalesce(metadata->>'heads', metadata->>'head', '') || ',') like '%,{args.head},%'"""):
+        return fail_return('el propietario eligió no mergear (hold) para este head')
     if q(f"""/*blockers*/ select 1 from issue_relations r join issues b on b.id = r.issue_id
              where r.company_id='{co}' and r.type='blocks' and r.related_issue_id='{iid}' and b.status not in ('done','cancelled')"""):
         return fail_return('la tarea tiene bloqueadores abiertos')
+    if approved:
+        arow = q(f"""/*approval*/ select d.status, coalesce(d.chosen_option_id,''), coalesce(d.rule_key,''),
+                            coalesce(d.metadata->>'issueId',''), coalesce(d.metadata->>'head',''),
+                            coalesce(extract(epoch from now() - d.decided_at)::bigint, 999999999)
+                     from decisions d where d.company_id='{co}' and d.id='{approved}' and d.origin_agent_id='{cfg['ceoAgentId']}'""")
+        if not arow:
+            return fail_return('Decisión de aprobación no encontrada')
+        a_status, a_chosen, a_rule, a_issue, a_head, a_age = arow[0]
+        if a_rule != 'ceo.merge_approval' or a_status != 'decided' or a_chosen != 'merge':
+            return fail_return(f'la Decisión no es una aprobación elegida (regla={a_rule}, status={a_status}, opción={a_chosen})')
+        if a_issue != iid or a_head != args.head:
+            return fail_return('la Decisión de aprobación es de otra tarea o de otro head')
+        if int(a_age) > APPROVAL_MAX_AGE:
+            return fail_return('la aprobación del propietario tiene más de 72 h')
     now = time.time()
     with locked():
         acks = read_acks()
@@ -1098,11 +1132,13 @@ def cmd_merge(args):
             return fail_return('ya se mergeó esta tarea para este head')
         if sum(1 for a in merges if a.get('at', 0) > now - 86400) >= MERGE_MAX_24H:
             return fail_return(f'más de {MERGE_MAX_24H} merges en 24 h')
+        if approved and any(a.get('approvalId') == approved for a in merges):
+            return fail_return('esta aprobación del propietario ya se usó en un merge')
         verds = [a for a in acks if a.get('type') == 'ack' and a.get('issueId') == iid and a.get('verdict')]
         last = verds[-1] if verds else None
         if not last or last['verdict'] != 'LISTA' or last.get('head') != args.head:
             return fail_return('el último veredicto registrado para esta tarea no es LISTA sobre este head: regístralo con `ack --verdict LISTA --head` antes de mergear')
-        if now - last.get('at', 0) > MERGE_VERDICT_MAX_AGE:
+        if not approved and now - last.get('at', 0) > MERGE_VERDICT_MAX_AGE:
             return fail_return('el veredicto LISTA tiene más de 2 h: repite el triaje')
     pr, err = view_pr(repo, num)
     if err:
@@ -1137,7 +1173,7 @@ def cmd_merge(args):
             return 5
     with locked():
         append_ack(dict(type='merge', at=now, mode=cfg.get('mode'), issueId=iid, identifier=args.identifier,
-                        head=args.head, repo=repo, pr=int(num)))
+                        head=args.head, repo=repo, pr=int(num), approvalId=approved))
     closed = False
     for _ in range(MERGE_POLL_TRIES):
         try:
@@ -1226,7 +1262,7 @@ def cmd_cancel_run(args):
 
 def decision_rows(cfg, did=None):
     cond = (f"and d.id='{did}'" if did else
-            "and d.status='decided' and d.rule_key='ceo.owner_action' and d.decided_at > now() - interval '7 days'")
+            "and d.status='decided' and d.rule_key in ('ceo.owner_action','ceo.merge_approval') and d.decided_at > now() - interval '7 days'")
     return q(f"""/*decisions*/ select d.id::text, d.status, coalesce(d.chosen_option_id,''), coalesce(d.rule_key,''),
                         d.origin_issue_id::text, d.metadata::text, coalesce(i.identifier,'')
                  from decisions d left join issues i on i.id = d.origin_issue_id
@@ -1283,8 +1319,21 @@ def decision_view(row, final, claimed, cur, cap_ok):
         md = {}
     actions = md.get('actions') if isinstance(md.get('actions'), dict) else {}
     action = actions.get(chosen)
-    if status != 'decided' or rule != 'ceo.owner_action':
+    if status != 'decided' or rule not in ('ceo.owner_action', 'ceo.merge_approval'):
         reason = f'decisión no aplicable (status={status}, regla={rule})'
+    elif rule == 'ceo.merge_approval':
+        if chosen != 'merge':
+            reason = f"opción {chosen or 'ninguna'} sin acción"
+        elif did in final:
+            reason = 'ya registrada con ack-decision'
+        elif did in claimed:
+            reason = 'ya reclamada por otro run'
+        elif not cap_ok:
+            reason = 'capacidad merge desactivada'
+        else:
+            reason = None
+        action = dict(command='merge', identifier=md.get('identifier'), head=md.get('head'), repo=md.get('repo'),
+                      pr=md.get('pr')) if chosen == 'merge' else None
     elif not chosen or chosen in NO_ACTION_OPTIONS:
         reason = f"opción {chosen or 'ninguna'} sin acción"
     elif did in final:
@@ -1297,8 +1346,8 @@ def decision_view(row, final, claimed, cur, cap_ok):
         reason = action_problem(action, md, cur)
     return dict(id=did, status=status, ruleKey=rule, chosenOptionId=chosen or None, originIssueId=origin,
                 originIdentifier=ident, issueId=md.get('issueId'), identifier=md.get('identifier'),
-                signalKey=md.get('signalKey'), action=action, acked=did in final, claimed=did in claimed,
-                executable=reason is None, reason=reason)
+                signalKey=md.get('signalKey'), head=md.get('head'), action=action, acked=did in final,
+                claimed=did in claimed, executable=reason is None, reason=reason)
 
 
 def decision_ack_sets():
@@ -1307,12 +1356,13 @@ def decision_ack_sets():
             {a['decisionId'] for a in lines if a.get('outcome') == 'claimed'})
 
 
-def view_of(cfg, row, final, claimed, cap_ok):
+def view_of(cfg, row, final, claimed, caps):
     try:
         md = json.loads(row[5] or '{}')
     except ValueError:
         md = {}
     cur = decision_issue_state(cfg, md.get('issueId'))
+    cap_ok = bool(caps['merge']) if row[3] == 'ceo.merge_approval' else bool(caps['decisionApply'])
     return decision_view(row, final, claimed, cur, cap_ok)
 
 
@@ -1323,14 +1373,14 @@ def cmd_decision(args):
         return 2
     rows = decision_rows(cfg, args.decision_id)
     final, claimed = decision_ack_sets()
-    cap_ok = act_mode_ok(cfg, 'decisionApply')
+    caps = effective_caps(cfg, load_state())
     if args.decision_id:
         if not rows:
             out({'error': 'decisión no encontrada (o no es del CEO)'})
             return 2
-        out(view_of(cfg, rows[0], final, claimed, cap_ok))
+        out(view_of(cfg, rows[0], final, claimed, caps))
         return 0
-    views = [view_of(cfg, r, final, claimed, cap_ok) for r in rows if r[0] not in final]
+    views = [view_of(cfg, r, final, claimed, caps) for r in rows if r[0] not in final]
     out({'decisions': views})
     return 0
 
@@ -1379,6 +1429,11 @@ def classify_decisions(rows):
                 res.append((ts, True))
             elif chosen == 'disagree':
                 res.append((ts, False))
+        elif rule == 'ceo.merge_approval':
+            if chosen == 'merge':
+                res.append((ts, True))
+            elif chosen == 'hold':
+                res.append((ts, False))
         elif rule == 'ceo.merged':
             if chosen == 'disagree':
                 res.append((ts, False))
@@ -1401,7 +1456,7 @@ def cmd_report(args):
                         coalesce(d.metadata->>'heads',''), coalesce(i.status,''), coalesce({heads_sql('i')}, '')
                  from decisions d left join issues i on i.id::text = d.metadata->>'issueId'
                  where d.company_id='{cfg['companyId']}' and d.origin_agent_id='{cfg['ceoAgentId']}'
-                   and d.rule_key in ('ceo.merge_ready','ceo.merge_not_ready','ceo.merged')""")
+                   and d.rule_key in ('ceo.merge_ready','ceo.merge_not_ready','ceo.merged','ceo.merge_approval')""")
     cls = classify_decisions([(r[0], r[1], r[2], r[3], r[4], int(r[5]), r[6], r[7], r[8]) for r in rows])
     window = [c for c in cls if c[0] >= since]
     last20 = cls[:20]
@@ -1445,6 +1500,7 @@ def build_parser():
     me = sub.add_parser('merge')
     me.add_argument('identifier')
     me.add_argument('--head', required=True)
+    me.add_argument('--approved-decision')
     me.set_defaults(fn=cmd_merge)
     cr = sub.add_parser('cancel-run')
     cr.add_argument('run_id')

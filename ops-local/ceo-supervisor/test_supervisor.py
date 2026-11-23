@@ -444,6 +444,11 @@ class BoardCmdTests(unittest.TestCase):
         s.append_ack(dict(type='ack', at=s.time.time(), issueId='iid', verdict='LISTA', head='b' * 40, kind='merge'))
         self.run_row = ['running', ENG, '200', self.PID, '0', '']
         self.XID = '88888888-8888-8888-8888-888888888888'
+        self.AID = '99999999-9999-9999-9999-999999999999'
+        self.approval = ['decided', 'merge', 'ceo.merge_approval', 'iid', 'b' * 40, '100']
+        self.cfg['capabilities'] = dict(merge='auto')
+        import os as _os
+        self.json.dump(self.cfg, open(_os.environ['CEO_SUPERVISOR_CONFIG'], 'w'))
         self.dec_rows = [[self.DID, 'decided', 'apply', 'ceo.owner_action', 'standing',
                           '{"actions":{"apply":{"issueId":"%s","patch":{"status":"todo"},"expect":{"status":"todo"}}},"issueId":"%s"}'
                           % (self.XID, self.XID), 'NSS-1']]
@@ -469,6 +474,8 @@ class BoardCmdTests(unittest.TestCase):
         return CliTests.run_return(self, head, body)
 
     def fake_q(self, sql):
+        if '/*approval*/' in sql:
+            return [self.approval] if self.approval else []
         if '/*ws*/' in sql:
             return self.refs
         if '/*hold*/' in sql:
@@ -608,6 +615,88 @@ class BoardCmdTests(unittest.TestCase):
         self.assertEqual(self.merge(), 6)  # escrito, gate sin cerrar: no reintentar
         self.assertEqual(len([a for a in s.read_acks() if a['type'] == 'merge']), 1)
         self.assertEqual(self.merge(), 4)
+
+    def set_merge_cap(self, v):
+        import os
+        self.cfg['capabilities'] = dict(merge=v)
+        self.json.dump(self.cfg, open(os.environ['CEO_SUPERVISOR_CONFIG'], 'w'))
+
+    def approved(self, did=None, head='b' * 40):
+        return self.call('merge', 'NSS-10', '--head', head, '--approved-decision', did or self.AID)[0]
+
+    def test_capability_tristate(self):
+        for given, want in ((None, 'approval'), (True, 'auto'), ('auto', 'auto'), ('approval', 'approval'),
+                            (False, False), ('si', False)):
+            cfg = dict(self.cfg, mode='act', capabilities={} if given is None else dict(merge=given))
+            self.assertEqual(s.capabilities(cfg)['merge'], want, given)
+
+    def test_approval_cap_requires_decision(self):
+        self.set_merge_cap('approval')
+        self.assertEqual(self.merge(), 4)
+        self.assertEqual(self.merged_calls(), [])
+        self.assertEqual(self.approved(), 0)
+        self.assertEqual(len(self.merged_calls()), 1)
+        self.assertEqual([a['approvalId'] for a in s.read_acks() if a['type'] == 'merge'], [self.AID])
+
+    def test_approval_decision_guards(self):
+        self.set_merge_cap('approval')
+        good = list(self.approval)
+        for bad in (['open'] + good[1:], [good[0], 'hold'] + good[2:], good[:2] + ['ceo.owner_action'] + good[3:],
+                    good[:3] + ['otra'] + good[4:], good[:4] + ['c' * 40, '100'], good[:5] + [str(s.APPROVAL_MAX_AGE + 5)]):
+            self.approval = bad
+            self.assertEqual(self.approved(), 4, bad)
+        self.approval = None
+        self.assertEqual(self.approved(), 4)
+        self.assertEqual(self.merged_calls(), [])
+        self.approval = good
+        self.assertEqual(self.approved(), 0)
+        # ya usada
+        self.assertEqual(self.approved(), 4)
+        self.assertEqual(len(self.merged_calls()), 1)
+
+    def test_approval_relaxes_verdict_age_but_keeps_guards(self):
+        import os
+        self.set_merge_cap('approval')
+        os.remove(s.sp('acks.jsonl'))
+        s.append_ack(dict(type='ack', at=s.time.time() - 10 * 3600, issueId='iid', verdict='LISTA', head='b' * 40, kind='merge'))
+        self.assertEqual(self.approved(), 0)
+        self.assertEqual(len(self.merged_calls()), 1)
+
+    def test_approval_keeps_ci_guard(self):
+        self.set_merge_cap('approval')
+        self.pr['statusCheckRollup'] = [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]
+        self.assertEqual(self.approved(), 4)
+        self.assertEqual(self.merged_calls(), [])
+
+    def test_approval_needs_lista_on_same_head(self):
+        import os
+        self.set_merge_cap('approval')
+        os.remove(s.sp('acks.jsonl'))
+        s.append_ack(dict(type='ack', at=s.time.time(), issueId='iid', verdict='NO_LISTA', head='b' * 40, kind='merge'))
+        self.assertEqual(self.approved(), 4)
+
+    def test_stale_decisions_merge_approval(self):
+        st = dict(signals={'k': dict(kind='merge', issueId='i1', detail=dict(heads=['h1']))})
+        rows = [('d1', 'NSS-1', 'i1', 'h1', 'in_review', 'ceo.merge_approval'),
+                ('d2', 'NSS-1', 'i1', 'h0', 'in_review', 'ceo.merge_approval'),
+                ('d3', 'NSS-2', 'i9', 'h1', 'in_review', 'ceo.merge_approval')]
+        self.assertEqual([d['id'] for d in s.stale_decisions(rows, st)], ['d2', 'd3'])
+
+    def test_decision_view_and_classify_merge_approval(self):
+        row = (self.AID, 'decided', 'merge', 'ceo.merge_approval', 'x', '{"issueId":"iid","identifier":"NSS-10","head":"%s"}' % ('b' * 40), 'NSS-10')
+        v = s.decision_view(row, set(), set(), None, 'approval')
+        self.assertTrue(v['executable'])
+        self.assertEqual(v['action']['command'], 'merge')
+        self.assertFalse(s.decision_view(row, set(), set(), None, False)['executable'])
+        self.assertFalse(s.decision_view(row[:2] + ('hold',) + row[3:], set(), set(), None, 'approval')['executable'])
+        self.assertEqual(s.classify_decisions([('ceo.merge_approval', 'decided', 'merge', '', '', 2),
+                                               ('ceo.merge_approval', 'decided', 'hold', '', '', 1)]),
+                         [(2, True), (1, False)])
+
+    def test_decisions_unapplied_covers_merge_approval_query(self):
+        import inspect
+        src = inspect.getsource(s.snapshot)
+        self.assertIn("rule_key='ceo.merge_approval' and d.chosen_option_id='merge'", src)
 
     def test_cancel_run_ok_and_guards(self):
         rc, _ = self.call('cancel-run', self.RUN)

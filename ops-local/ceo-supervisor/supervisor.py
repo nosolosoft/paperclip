@@ -449,11 +449,12 @@ def decide_fire(standing, pending_count, last_fire, now):
     if standing['status'] not in FIREABLE:
         return f"stuck:status_{standing['status']}"
     lw = standing.get('lastWake')
-    if (last_fire and lw and lw['at'] >= last_fire['at'] and lw['status'] == 'skipped'
+    fat = int(last_fire['at']) if last_fire else 0   # los epochs de BD van truncados al segundo
+    if (last_fire and lw and lw['at'] >= fat and lw['status'] == 'skipped'
             and int(lw['at'] // 86400) == int(now // 86400)):
         return f"stuck:{lw['reason'] or 'wake_skipped'}"
     if (last_fire and last_fire.get('noRun', 0) >= NO_RUN_MAX
-            and not (standing.get('lastRunAt') and standing['lastRunAt'] >= last_fire['at'])):
+            and not (standing.get('lastRunAt') and standing['lastRunAt'] >= fat)):
         return 'stuck:no_run_after_fire'
     if not last_fire or now - last_fire['at'] >= FIRE_MIN_INTERVAL_SEC[standing['route']]:
         return 'fire'
@@ -464,7 +465,7 @@ def update_fire_tracking(fire, standing, now):
     """Cuenta disparos sin run posterior (a los 5 min). Muta `fire`."""
     if not fire:
         return
-    if standing.get('lastRunAt') and standing['lastRunAt'] >= fire['at']:
+    if standing.get('lastRunAt') and standing['lastRunAt'] >= int(fire['at']):
         fire['noRun'] = 0
         fire['counted'] = True
     elif now - fire['at'] >= NO_RUN_WAIT_SEC and not fire.get('counted'):

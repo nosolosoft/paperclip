@@ -174,6 +174,13 @@ class Fire(unittest.TestCase):
         self.assertEqual(s.decide_fire(self.standing(lastRunAt=now - 500), 1, fire, now), 'fire')
         s.update_fire_tracking(fire, self.standing(lastRunAt=now - 500), now)
         self.assertEqual(fire['noRun'], 0)
+        # regresión: lastRunAt llega truncado al segundo desde la BD; un run creado 0,15 s después del disparo
+        # (fire.at con fracción) no debe perderse y dejar `stuck:no_run_after_fire` para siempre
+        fire3 = dict(at=1795457950.2787178, noRun=2, counted=True)
+        st3 = self.standing(lastRunAt=1795457950)
+        self.assertEqual(s.decide_fire(st3, 1, fire3, fire3['at'] + 20000), 'fire')
+        s.update_fire_tracking(fire3, st3, fire3['at'] + 20000)
+        self.assertEqual(fire3['noRun'], 0)
         # sin pendientes
         self.assertEqual(s.decide_fire(self.standing(), 0, None, now), 'wait')
         self.assertEqual(s.decide_fire(self.standing(status='cancelled'), 1, None, now), 'stuck:cancelled')

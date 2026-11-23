@@ -51,6 +51,15 @@ QA_WATCH_DAYS = 7
 NO_ACTION_OPTIONS = ('self', 'skip', 'done')
 OK_CHECKS = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 PR_URL_RE = re.compile(r'^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)/?$')
+MERGE_VERDICT_MAX_AGE = 7200  # el veredicto LISTA debe tener menos de 2 h
+MERGE_VIEW_RETRIES = 3
+MERGE_VIEW_WAIT = 20
+CAPS = ('unblock', 'merge', 'return', 'cancelRun', 'decisionApply')
+SECRET_KEY_RE = re.compile(r'(?i)TOKEN|KEY|SECRET')
+RETURN_STUCK_HOURS = 24
+DECISION_UNAPPLIED_MIN = 30
+PATCH_FIELDS = ('status', 'assigneeAgentId', 'comment', 'unblockDescriptor')
+ACTION_FIELDS = ('issueId', 'patch', 'expect')
 INTERACTION_KIND = 'ask_user_questions'
 
 ROUTES = ('unblock', 'merge')
@@ -126,6 +135,25 @@ def load_config():
     cfg.setdefault('standingIssues', {})
     cfg.setdefault('projects', {})
     return cfg
+
+
+def capabilities(cfg):
+    """Capacidades act por acción. Con modo distinto de act, todas false; con act, true salvo que `capabilities` diga false."""
+    if cfg.get('mode') != 'act':
+        return {c: False for c in CAPS}
+    given = cfg.get('capabilities') or {}
+    return {c: bool(given.get(c, True)) for c in CAPS}
+
+
+def effective_caps(cfg, state):
+    """Como `capabilities`, pero también exige que el detector aplique `act` (no degradado a observe)."""
+    if state.get('mode') != 'act':
+        return {c: False for c in CAPS}
+    return capabilities(cfg)
+
+
+def act_mode_ok(cfg, cap):
+    return effective_caps(cfg, load_state())[cap]
 
 
 def effective_mode(cfg, standing):
@@ -227,18 +255,38 @@ def snapshot(cfg, watch_ids=()):
 
     cfg_revs = int(q(f"""select count(*) from agent_config_revisions where company_id='{co}'
                          and created_by_agent_id is not null and created_at > now() - interval '24 hours'""")[0][0])
+    watch = watch_ids if isinstance(watch_ids, dict) else {w: {} for w in watch_ids}
     qa_watch = {}
-    wids = [w for w in watch_ids if w and UUID_RE.match(w)]
-    if wids:
-        for r in q(f"""select i.id::text, i.status,
+    for iid, ent in watch.items():
+        if not iid or not UUID_RE.match(iid):
+            continue
+        since_ts = int((ent or {}).get('returnedAt') or 0)
+        for r in q(f"""/*qawatch*/ select i.id::text, i.status,
                    coalesce(jsonb_typeof(i.execution_policy->'stages')='array' and exists(
                        select 1 from jsonb_array_elements(i.execution_policy->'stages') s where s->>'type'='review'), false),
                    coalesce(jsonb_typeof(i.execution_state->'currentParticipant')='object', false),
-                   coalesce(i.execution_state->>'qaVerdict','')
-                   from issues i where i.company_id='{co}' and i.id in ({sql_ids(wids)})"""):
-            qa_watch[r[0]] = dict(status=r[1], ok=(r[2] == 't' and r[3] == 't'), verdict=r[4])
+                   coalesce(i.execution_state->>'qaVerdict',''),
+                   (exists(select 1 from heartbeat_runs r where r.company_id='{co}'
+                             and coalesce(r.issue_id::text, r.context_snapshot->>'issueId')='{iid}'
+                             and r.created_at > to_timestamp({since_ts}) and r.error ilike '%final_participant_required%')
+                    or exists(select 1 from issue_comments c where c.issue_id='{iid}'
+                             and c.created_at > to_timestamp({since_ts}) and c.body ilike '%final_participant_required%')
+                    or exists(select 1 from activity_log a where a.company_id='{co}' and a.entity_id='{iid}'
+                             and a.created_at > to_timestamp({since_ts}) and a.details::text ilike '%final_participant_required%'))
+                   from issues i where i.company_id='{co}' and i.id='{iid}'"""):
+            qa_watch[r[0]] = dict(status=r[1], ok=(r[2] == 't' and r[3] == 't'), verdict=r[4], fpr=(r[5] == 't'))
+    env_keys = [r[0] for r in q(f"""/*envkeys*/ select k from agents a,
+                 jsonb_object_keys(case when jsonb_typeof(a.adapter_config->'env')='object' then a.adapter_config->'env'
+                                        else '{{}}'::jsonb end) k
+                 where a.company_id='{co}' and a.id='{ceo}'""")]
+    decided = [(r[0], r[1], int(r[2])) for r in q(f"""/*decided*/ select d.id::text, coalesce(d.metadata->>'identifier', i.identifier, ''),
+                   extract(epoch from d.decided_at)::bigint
+                 from decisions d left join issues i on i.id = d.origin_issue_id
+                 where d.company_id='{co}' and d.origin_agent_id='{ceo}' and d.rule_key='ceo.owner_action'
+                   and d.status='decided' and d.decided_at is not null and d.decided_at > now() - interval '7 days'""")]
     return dict(issues=issues, busy=busy, blockers=blockers, interactions=interactions, longRuns=long_runs,
-                mergeEpoch=merge_epoch, standing=standing, configRevs=cfg_revs, qaWatch=qa_watch)
+                mergeEpoch=merge_epoch, standing=standing, configRevs=cfg_revs, qaWatch=qa_watch,
+                ceoEnvKeys=env_keys, decided=decided)
 
 
 # ---------------------------------------------------------------- señales (puro)
@@ -418,13 +466,20 @@ def update_fire_tracking(fire, standing, now):
         fire['counted'] = True
 
 
+def decisions_unapplied(rows, acks, now):
+    """rows: [(id, identifier, decidedAtEpoch)] de owner_action decididas. Sin `decision_ack` final (acted|noop) tras 30 min."""
+    done = {a.get('decisionId') for a in acks if a.get('type') == 'decision_ack' and a.get('outcome') in ('acted', 'noop')}
+    return [dict(id=r[0], identifier=r[1], at=int(r[2])) for r in rows
+            if r[0] not in done and now - int(r[2]) > DECISION_UNAPPLIED_MIN * 60]
+
 
 # ---------------------------------------------------------------- vigilancia post-devolución (puro)
 def update_qa_watch(state, wsnap, now):
-    """state['qaWatch'][issueId] = {identifier, head, returnedAt, inReviewAt, missing}. wsnap[issueId] = {status, ok, verdict}.
+    """state['qaWatch'][issueId] = {identifier, head, returnedAt, inReviewAt, missing, stuck}. wsnap[issueId] = {status, ok, verdict, fpr}.
     Una tarea devuelta vuelve a in_review con el re-handoff del Engineer: a los QA_CHECK_MIN de entrar debe tener
-    política con etapa review y `currentParticipant` (`ok`). Si no, `missing`. Se limpia al cumplirse `ok`, al aparecer un
-    veredicto distinto de `pass` (un `pass` antiguo puede sobrevivir a la devolución), al cerrarse la tarea o a los 7 días."""
+    política con etapa review y `currentParticipant` (`ok`). Si no, `missing`. `stuck`: en las 24 h tras la devolución la tarea
+    está `blocked` o algo menciona `final_participant_required` (`fpr`). Se limpia al cumplirse `ok`, al aparecer un
+    veredicto distinto de `pass`, al cerrarse la tarea o a los 7 días."""
     watch = state.setdefault('qaWatch', {})
     for iid in list(watch):
         e = watch[iid]
@@ -437,6 +492,7 @@ def update_qa_watch(state, wsnap, now):
         if w['status'] in CLOSED:
             del watch[iid]
             continue
+        e['stuck'] = (now - e['returnedAt'] <= RETURN_STUCK_HOURS * 3600) and (w['status'] == 'blocked' or bool(w.get('fpr')))
         if w['status'] != 'in_review':
             e['inReviewAt'] = None
             e['missing'] = False
@@ -447,6 +503,7 @@ def update_qa_watch(state, wsnap, now):
             del watch[iid]
         elif now - e['inReviewAt'] >= QA_CHECK_MIN * 60:
             e['missing'] = True
+
 
 # ---------------------------------------------------------------- unattended / status
 def build_unattended(state, mode, now, config_revs, cfg, config_problem):
@@ -463,6 +520,12 @@ def build_unattended(state, mode, now, config_revs, cfg, config_problem):
     if config_revs > 0:
         out.append(dict(identifier='config', kind='config', reason='config_changed_by_agent', sinceAt=mark('config_changed'),
                         note=f'{config_revs} revisiones de configuración creadas por un agente en 24 h'))
+    for k in state.get('secretKeys') or []:
+        out.append(dict(identifier='config', kind='config', reason='secret_in_adapter_config', sinceAt=mark(f'secret:{k}'),
+                        note=f'adapterConfig.env del CEO contiene la clave {k}'))
+    for d in state.get('decisionsUnapplied') or []:
+        out.append(dict(identifier=d['identifier'] or 'decision', kind='decision', reason='decision_unapplied',
+                        sinceAt=iso(d['at']), note=f"Decisión {d['id']} decidida hace más de {DECISION_UNAPPLIED_MIN} min sin ack-decision"))
     if config_problem:
         ident = (si.get('unblock') or {}).get('identifier') or 'config'
         out.append(dict(identifier=ident, kind='config', reason='ceo_stuck', sinceAt=mark(f'cfg:{config_problem}'),
@@ -489,6 +552,9 @@ def build_unattended(state, mode, now, config_revs, cfg, config_problem):
             out.append(dict(identifier='token', kind='token', reason='board_token_expired', sinceAt=mark('token'),
                             note='token de board caducado: `paperclipai auth login`'))
         for iid, e in (state.get('qaWatch') or {}).items():
+            if e.get('stuck'):
+                out.append(dict(identifier=e['identifier'], kind='qa', reason='return_stuck', sinceAt=iso(e['returnedAt']),
+                                note='tarea devuelta por el CEO: bloqueada o con final_participant_required; no repetir el PATCH, revisar a mano'))
             if e.get('missing'):
                 out.append(dict(identifier=e['identifier'], kind='qa', reason='qa_missing_after_return',
                                 sinceAt=iso(e['inReviewAt']),
@@ -622,7 +688,7 @@ def write_status(state, mode, unattended, now):
 
 def run_pass(once=False):
     cfg = load_config()
-    snap = snapshot(cfg, list(load_state().get('qaWatch') or {}))
+    snap = snapshot(cfg, load_state().get('qaWatch') or {})
     now = time.time()
     mode, problem = effective_mode(cfg, snap['standing'])
     actions = []
@@ -632,6 +698,8 @@ def run_pass(once=False):
         cands = compute_signals(snap, state, now, cfg)
         apply_lifecycle(state, cands, acks, now, mode)
         update_qa_watch(state, snap.get('qaWatch') or {}, now)
+        state['secretKeys'] = sorted(k for k in snap.get('ceoEnvKeys') or [] if SECRET_KEY_RE.search(k))
+        state['decisionsUnapplied'] = decisions_unapplied(snap.get('decided') or [], acks, now)
         state['lastTickAt'] = now
         stuck = {}
         mt = auth_mtime()
@@ -738,7 +806,8 @@ def cmd_pending(args):
         sigs.append(dict(key=k, kind=e['kind'], identifier=e['identifier'], issueId=e['issueId'], project=e['project'],
                          status=e['status'], title=e['title'], assigneeAgentId=e['assigneeAgentId'],
                          detail=dict(e['detail'], previousVerdict=last_verdict(acks, e['issueId']))))
-    res = dict(mode=st.get('mode'), route=route, remaining=max(0, len(pend) - limit), signals=sigs)
+    res = dict(mode=st.get('mode'), capabilities=effective_caps(cfg, st), route=route,
+               remaining=max(0, len(pend) - limit), signals=sigs)
     if route == 'merge':
         rows = q(f"""select d.id::text, coalesce(i.identifier,''), coalesce(d.metadata->>'issueId',''), coalesce(d.metadata->>'heads',''),
                             coalesce(i.status,'')
@@ -797,12 +866,12 @@ def cmd_route(args):
     return 0
 
 
-def fail_return(msg, code=4):
-    out({'ok': False, 'error': msg})
+def fail_return(msg, code=4, **extra):
+    out({'ok': False, 'error': msg, **extra})
     return code
 
 
-SECRET_RE = re.compile(r'(?i)bearer\s|ghp_[A-Za-z0-9]|github_pat_|\bsk-[A-Za-z0-9]')
+SECRET_RE = re.compile(r'(?i)bearer\s+[A-Za-z0-9._-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}')
 
 
 def body_root():
@@ -848,8 +917,8 @@ def return_state(co, iid):
 def cmd_return(args):
     cfg = load_config()
     co = cfg['companyId']
-    if cfg.get('mode') != 'act':
-        return fail_return('modo distinto de act')
+    if not capabilities(cfg)['return']:
+        return fail_return('capacidad return no activa (modo act y capabilities.return)')
     if not SHA_RE.match(args.head or ''):
         return fail_return('--head debe ser un sha de 40 caracteres')
     if not re.match(r'^[A-Z]+-\d+$', args.identifier):
@@ -936,12 +1005,16 @@ def gh_summary(text):
 
 
 def checks_problem(rollup):
-    """None si todas las comprobaciones están en SUCCESS/NEUTRAL/SKIPPED y terminadas; si no, el motivo."""
-    for c in rollup or []:
+    """None si hay al menos un check y todos están en SUCCESS/NEUTRAL/SKIPPED y terminados; si no, el motivo."""
+    if not rollup:
+        return 'la PR no tiene ningún check'
+    for c in rollup:
         name = c.get('name') or c.get('context') or '?'
         if c.get('status') and c['status'] != 'COMPLETED':  # CheckRun en curso
             return f'check pendiente: {name}'
         v = c.get('conclusion') or c.get('state') or ''
+        if v in ('PENDING', 'EXPECTED', 'QUEUED', 'IN_PROGRESS'):
+            return f'check pendiente: {name}'
         if v not in OK_CHECKS:
             return f'check {name}: {v or "sin resultado"}'
     return None
@@ -958,16 +1031,30 @@ def handoff_pairs(co, iid):
         from issues i where i.company_id='{co}' and i.id='{iid}' and i.execution_state->'qaEvidence'->'handoff'->>'headSha' is not null""")]
 
 
-def act_mode_ok(cfg):
-    """Modo efectivo act: el de config y el que el detector aplica (no degradado a observe)."""
-    return cfg.get('mode') == 'act' and load_state().get('mode') == 'act'
+def view_pr(repo, num):
+    """Devuelve (pr|None, error). Reintenta ante mergeable/mergeStateStatus UNKNOWN."""
+    pr = None
+    for attempt in range(MERGE_VIEW_RETRIES):
+        rc, so, se = run_gh(['pr', 'view', num, '-R', repo, '--json',
+                             'headRefOid,baseRefName,state,mergeable,mergeStateStatus,statusCheckRollup'])
+        if rc != 0:
+            return None, ('gh pr view falló', gh_summary(se))
+        try:
+            pr = json.loads(so)
+        except ValueError:
+            return None, ('gh pr view devolvió JSON ilegible', '')
+        if 'UNKNOWN' in (pr.get('mergeable'), pr.get('mergeStateStatus')) and attempt < MERGE_VIEW_RETRIES - 1:
+            time.sleep(MERGE_VIEW_WAIT)
+            continue
+        break
+    return pr, None
 
 
 def cmd_merge(args):
     cfg = load_config()
     co = cfg['companyId']
-    if not act_mode_ok(cfg):
-        return fail_return('modo efectivo distinto de act')
+    if not act_mode_ok(cfg, 'merge'):
+        return fail_return('capacidad merge no activa (modo efectivo act y capabilities.merge)')
     if not SHA_RE.match(args.head or ''):
         return fail_return('--head debe ser un sha de 40 caracteres')
     if not re.match(r'^[A-Z]+-\d+$', args.identifier):
@@ -992,27 +1079,17 @@ def cmd_merge(args):
     if not m:
         return fail_return(f'la URL del handoff de QA para ese head no es una PR de GitHub ({url!r})')
     repo, num = m.group(1), m.group(2)
-    rc, so, se = run_gh(['pr', 'view', num, '-R', repo, '--json',
-                         'headRefOid,state,mergeable,mergeStateStatus,statusCheckRollup'])
-    if rc != 0:
-        out({'ok': False, 'error': 'gh pr view falló', 'detail': gh_summary(se)})
-        return 5
-    try:
-        pr = json.loads(so)
-    except ValueError:
-        out({'ok': False, 'error': 'gh pr view devolvió JSON ilegible'})
-        return 5
-    if pr.get('headRefOid') != args.head:
-        return fail_return(f"--head no coincide con el head actual de la PR ({pr.get('headRefOid')})")
-    if pr.get('state') != 'OPEN':
-        return fail_return(f"la PR no está OPEN ({pr.get('state')})")
-    if pr.get('mergeable') != 'MERGEABLE':
-        return fail_return(f"la PR no es MERGEABLE ({pr.get('mergeable')})")
-    if pr.get('mergeStateStatus') in ('DIRTY', 'DRAFT', 'UNKNOWN'):
-        return fail_return(f"mergeStateStatus {pr.get('mergeStateStatus')}")
-    prob = checks_problem(pr.get('statusCheckRollup'))
-    if prob:
-        return fail_return(prob)
+    # guardas de BD (antes de tocar GitHub)
+    refs = {r[0] for r in q(f"""/*ws*/ select default_ref from project_workspaces where project_id='{pid}'
+                                and default_ref is not null and default_ref <> '' and repo_url ilike '%{repo}%'""") if r[0]}
+    if not refs:
+        return fail_return(f'no se puede determinar la rama base (defaultRef) del repo {repo} en los workspaces del proyecto')
+    if q(f"""/*hold*/ select 1 from decisions where company_id='{co}' and rule_key='ceo.merge_ready' and chosen_option_id='hold'
+             and metadata->>'issueId'='{iid}' and (',' || coalesce(metadata->>'heads','') || ',') like '%,{args.head},%'"""):
+        return fail_return('el propietario eligió «No mergear todavía» (hold) para este head')
+    if q(f"""/*blockers*/ select 1 from issue_relations r join issues b on b.id = r.issue_id
+             where r.company_id='{co}' and r.type='blocks' and r.related_issue_id='{iid}' and b.status not in ('done','cancelled')"""):
+        return fail_return('la tarea tiene bloqueadores abiertos')
     now = time.time()
     with locked():
         acks = read_acks()
@@ -1021,13 +1098,43 @@ def cmd_merge(args):
             return fail_return('ya se mergeó esta tarea para este head')
         if sum(1 for a in merges if a.get('at', 0) > now - 86400) >= MERGE_MAX_24H:
             return fail_return(f'más de {MERGE_MAX_24H} merges en 24 h')
-        if not any(a.get('type') == 'ack' and a.get('issueId') == iid and a.get('verdict') == 'LISTA'
-                   and a.get('head') == args.head for a in acks):
-            return fail_return('falta el `ack --verdict LISTA --head` de esta tarea y head: regístralo antes de mergear')
-    rc, so, se = run_gh(['pr', 'merge', num, '-R', repo, '--merge', '--match-head-commit', args.head])
-    if rc != 0:
-        out({'ok': False, 'error': 'gh pr merge falló', 'detail': gh_summary(se or so)})
+        verds = [a for a in acks if a.get('type') == 'ack' and a.get('issueId') == iid and a.get('verdict')]
+        last = verds[-1] if verds else None
+        if not last or last['verdict'] != 'LISTA' or last.get('head') != args.head:
+            return fail_return('el último veredicto registrado para esta tarea no es LISTA sobre este head: regístralo con `ack --verdict LISTA --head` antes de mergear')
+        if now - last.get('at', 0) > MERGE_VERDICT_MAX_AGE:
+            return fail_return('el veredicto LISTA tiene más de 2 h: repite el triaje')
+    pr, err = view_pr(repo, num)
+    if err:
+        out({'ok': False, 'error': err[0], 'detail': err[1]})
         return 5
+    if pr.get('headRefOid') != args.head:
+        return fail_return(f"--head no coincide con el head actual de la PR ({pr.get('headRefOid')})")
+    if pr.get('state') != 'OPEN':
+        return fail_return(f"la PR no está OPEN ({pr.get('state')})")
+    if pr.get('baseRefName') not in refs:
+        return fail_return(f"la rama base de la PR ({pr.get('baseRefName')}) no es la rama de integración del proyecto ({', '.join(sorted(refs))})")
+    if pr.get('mergeable') == 'UNKNOWN' or pr.get('mergeStateStatus') == 'UNKNOWN':
+        return fail_return('GitHub aún calcula la mergeabilidad (UNKNOWN)', retry=True)
+    if pr.get('mergeable') != 'MERGEABLE':
+        return fail_return(f"la PR no es MERGEABLE ({pr.get('mergeable')})")
+    if pr.get('mergeStateStatus') in ('DIRTY', 'DRAFT', 'BLOCKED'):
+        return fail_return(f"mergeStateStatus {pr.get('mergeStateStatus')}")
+    prob = checks_problem(pr.get('statusCheckRollup'))
+    if prob:
+        return fail_return(prob, retry=prob.startswith('check pendiente'))
+    rc, so, se = run_gh(['pr', 'merge', num, '-R', repo, '--merge', '--match-head-commit', args.head])
+    if rc != 0:  # incluye timeout: el merge pudo hacerse igualmente
+        rc2, so2, _ = run_gh(['pr', 'view', num, '-R', repo, '--json', 'state,mergeCommit'])
+        merged = False
+        if rc2 == 0:
+            try:
+                merged = json.loads(so2).get('state') == 'MERGED'
+            except ValueError:
+                merged = False
+        if not merged:
+            out({'ok': False, 'error': 'gh pr merge falló', 'detail': gh_summary(se or so)})
+            return 5
     with locked():
         append_ack(dict(type='merge', at=now, mode=cfg.get('mode'), issueId=iid, identifier=args.identifier,
                         head=args.head, repo=repo, pr=int(num)))
@@ -1046,11 +1153,30 @@ def cmd_merge(args):
     return 0 if closed else 6
 
 
+def live_descendants(pid):
+    """Pids descendientes vivos de `pid` (vía ps). Ante error de ps devuelve [-1] (conservador)."""
+    try:
+        p = subprocess.run(['ps', '-e', '-o', 'pid=,ppid='], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return [-1]
+    kids = {}
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, todo = [], [pid]
+    while todo:
+        for c in kids.get(todo.pop(), []):
+            found.append(c)
+            todo.append(c)
+    return found
+
+
 def cmd_cancel_run(args):
     cfg = load_config()
     co = cfg['companyId']
-    if not act_mode_ok(cfg):
-        return fail_return('modo efectivo distinto de act')
+    if not act_mode_ok(cfg, 'cancelRun'):
+        return fail_return('capacidad cancelRun no activa (modo efectivo act y capabilities.cancelRun)')
     rid = args.run_id
     if not UUID_RE.match(rid or ''):
         return fail_return('runId inválido')
@@ -1058,13 +1184,14 @@ def cmd_cancel_run(args):
                         coalesce((extract(epoch from now() - r.started_at) / 60)::int, 0),
                         coalesce(i.project_id::text,''),
                         (select count(*) from heartbeat_run_events e where e.run_id = r.id
-                            and e.created_at > now() - interval '{CANCEL_QUIET_MIN} minutes')
+                            and e.created_at > now() - interval '{CANCEL_QUIET_MIN} minutes'),
+                        coalesce(r.process_pid::text,'')
                  from heartbeat_runs r
                  left join issues i on i.id::text = coalesce(r.issue_id::text, r.context_snapshot->>'issueId')
                  where r.company_id='{co}' and r.id='{rid}'""")
     if not rows:
         return fail_return('run no encontrado')
-    status, agent, age_min, pid, events = rows[0]
+    status, agent, age_min, pid, events, ppid = rows[0]
     if status != 'running':
         return fail_return(f'el run no está running ({status})')
     if int(age_min) < LONG_RUN_MIN:
@@ -1075,6 +1202,10 @@ def cmd_cancel_run(args):
         return fail_return('el run no pertenece a una tarea de un proyecto supervisado')
     if agent == cfg['ceoAgentId']:
         return fail_return('no se cancelan runs del propio CEO')
+    if ppid.isdigit() and int(ppid) > 0:
+        kids = live_descendants(int(ppid))
+        if kids:
+            return fail_return(f'proceso vivo: el run (pid {ppid}) tiene {len(kids)} procesos hijo en ejecución')
     now = time.time()
     with locked():
         cancels = [a for a in read_acks() if a.get('type') == 'cancel_run']
@@ -1096,14 +1227,55 @@ def cmd_cancel_run(args):
 def decision_rows(cfg, did=None):
     cond = (f"and d.id='{did}'" if did else
             "and d.status='decided' and d.rule_key='ceo.owner_action' and d.decided_at > now() - interval '7 days'")
-    return q(f"""select d.id::text, d.status, coalesce(d.chosen_option_id,''), coalesce(d.rule_key,''),
+    return q(f"""/*decisions*/ select d.id::text, d.status, coalesce(d.chosen_option_id,''), coalesce(d.rule_key,''),
                         d.origin_issue_id::text, d.metadata::text, coalesce(i.identifier,'')
                  from decisions d left join issues i on i.id = d.origin_issue_id
                  where d.company_id='{cfg['companyId']}' and d.origin_agent_id='{cfg['ceoAgentId']}' {cond}
                  order by d.decided_at desc nulls last limit 20""")
 
 
-def decision_view(row, acked):
+def decision_issue_state(cfg, issue_id):
+    """{status, assignee, live} de la tarea objetivo o None."""
+    if not issue_id or not UUID_RE.match(str(issue_id)):
+        return None
+    co = cfg['companyId']
+    rows = q(f"""/*cur*/ select i.status, coalesce(i.assignee_agent_id::text,''),
+                   (exists(select 1 from heartbeat_runs r where r.company_id='{co}' and r.status in {ACTIVE_RUN}
+                             and coalesce(r.issue_id::text, r.context_snapshot->>'issueId')='{issue_id}')
+                    or exists(select 1 from agent_wakeup_requests w where w.company_id='{co}' and w.status in {PENDING_WAKE}
+                             and w.payload->>'issueId'='{issue_id}'))
+                 from issues i where i.company_id='{co}' and i.id='{issue_id}'""")
+    return dict(status=rows[0][0], assignee=rows[0][1], live=(rows[0][2] == 't')) if rows else None
+
+
+def action_problem(action, md, cur):
+    """Motivo por el que la acción de una Decisión NO es ejecutable ahora, o None."""
+    if not isinstance(action, dict):
+        return 'sin acción para esa opción'
+    if set(action) - set(ACTION_FIELDS):
+        return 'la acción tiene campos no permitidos (solo issueId, patch, expect)'
+    if not action.get('issueId') or action.get('issueId') != md.get('issueId'):
+        return 'action.issueId distinto de metadata.issueId'
+    patch = action.get('patch')
+    if not isinstance(patch, dict) or not patch:
+        return 'la acción no tiene patch'
+    if set(patch) - set(PATCH_FIELDS):
+        return f"patch con campos fuera de la lista blanca ({', '.join(PATCH_FIELDS)})"
+    if 'status' in patch and patch['status'] not in ('todo', 'blocked'):
+        return 'patch.status solo puede ser todo o blocked'
+    expect = action.get('expect')
+    if not isinstance(expect, dict) or 'status' not in expect:
+        return 'la acción no tiene expect.status'
+    if cur is None:
+        return 'tarea objetivo no encontrada'
+    if cur['live']:
+        return 'run_vivo: la tarea tiene un run o wake vivo; no actúes ni hagas ack (se reintentará en el siguiente run)'
+    if cur['status'] != expect['status'] or (cur['assignee'] or '') != (expect.get('assigneeAgentId') or ''):
+        return f"la tarea cambió desde que se propuso (ahora status={cur['status']}, assignee={cur['assignee'] or 'ninguno'})"
+    return None
+
+
+def decision_view(row, final, claimed, cur, cap_ok):
     did, status, chosen, rule, origin, meta, ident = row
     try:
         md = json.loads(meta or '{}')
@@ -1111,15 +1283,37 @@ def decision_view(row, acked):
         md = {}
     actions = md.get('actions') if isinstance(md.get('actions'), dict) else {}
     action = actions.get(chosen)
+    if status != 'decided' or rule != 'ceo.owner_action':
+        reason = f'decisión no aplicable (status={status}, regla={rule})'
+    elif not chosen or chosen in NO_ACTION_OPTIONS:
+        reason = f"opción {chosen or 'ninguna'} sin acción"
+    elif did in final:
+        reason = 'ya registrada con ack-decision'
+    elif did in claimed:
+        reason = 'ya reclamada por otro run'
+    elif not cap_ok:
+        reason = 'capacidad decisionApply desactivada'
+    else:
+        reason = action_problem(action, md, cur)
     return dict(id=did, status=status, ruleKey=rule, chosenOptionId=chosen or None, originIssueId=origin,
                 originIdentifier=ident, issueId=md.get('issueId'), identifier=md.get('identifier'),
-                signalKey=md.get('signalKey'), action=action, acked=did in acked,
-                executable=(status == 'decided' and rule == 'ceo.owner_action' and chosen not in NO_ACTION_OPTIONS
-                            and bool(chosen) and action is not None and did not in acked))
+                signalKey=md.get('signalKey'), action=action, acked=did in final, claimed=did in claimed,
+                executable=reason is None, reason=reason)
 
 
-def decision_acked_ids():
-    return {a.get('decisionId') for a in read_acks() if a.get('type') == 'decision_ack'}
+def decision_ack_sets():
+    lines = [a for a in read_acks() if a.get('type') == 'decision_ack']
+    return ({a['decisionId'] for a in lines if a.get('outcome') in ('acted', 'noop')},
+            {a['decisionId'] for a in lines if a.get('outcome') == 'claimed'})
+
+
+def view_of(cfg, row, final, claimed, cap_ok):
+    try:
+        md = json.loads(row[5] or '{}')
+    except ValueError:
+        md = {}
+    cur = decision_issue_state(cfg, md.get('issueId'))
+    return decision_view(row, final, claimed, cur, cap_ok)
 
 
 def cmd_decision(args):
@@ -1128,15 +1322,16 @@ def cmd_decision(args):
         out({'error': 'decisionId inválido'})
         return 2
     rows = decision_rows(cfg, args.decision_id)
-    acked = decision_acked_ids()
+    final, claimed = decision_ack_sets()
+    cap_ok = act_mode_ok(cfg, 'decisionApply')
     if args.decision_id:
         if not rows:
             out({'error': 'decisión no encontrada (o no es del CEO)'})
             return 2
-        out(decision_view(rows[0], acked))
+        out(view_of(cfg, rows[0], final, claimed, cap_ok))
         return 0
-    views = [decision_view(r, acked) for r in rows]
-    out({'decisions': [v for v in views if not v['acked']]})
+    views = [view_of(cfg, r, final, claimed, cap_ok) for r in rows if r[0] not in final]
+    out({'decisions': views})
     return 0
 
 
@@ -1149,15 +1344,16 @@ def cmd_ack_decision(args):
         out({'ok': False, 'error': 'decisión no encontrada (o no es del CEO)'})
         return 2
     with locked():
-        if args.decision_id in decision_acked_ids():
-            out({'ok': False, 'error': 'decisión ya registrada'})
+        final, claimed = decision_ack_sets()
+        if args.decision_id in final or (args.outcome == 'claimed' and args.decision_id in claimed):
+            out({'ok': False, 'error': 'decisión ya registrada o reclamada'})
             return 2
         line = dict(type='decision_ack', at=time.time(), mode=cfg.get('mode'), decisionId=args.decision_id,
                     outcome=args.outcome)
         if args.note:
             line['note'] = args.note
         append_ack(line)
-    out({'ok': True, 'decisionId': args.decision_id})
+    out({'ok': True, 'decisionId': args.decision_id, 'outcome': args.outcome})
     return 0
 
 
@@ -1258,7 +1454,7 @@ def build_parser():
     de.set_defaults(fn=cmd_decision)
     ad = sub.add_parser('ack-decision')
     ad.add_argument('decision_id')
-    ad.add_argument('--outcome', choices=('acted', 'noop'), required=True)
+    ad.add_argument('--outcome', choices=('claimed', 'acted', 'noop'), required=True)
     ad.add_argument('--note')
     ad.set_defaults(fn=cmd_ack_decision)
     rp = sub.add_parser('report')

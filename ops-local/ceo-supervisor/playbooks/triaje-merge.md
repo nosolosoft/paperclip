@@ -6,7 +6,7 @@ Te ha despertado el detector con un comentario en tu tarea permanente «Supervis
 
 ## 0. Despertar por Decisión
 
-Si `$PAPERCLIP_WAKE_REASON` es `decision_decided` (el payload `{issueId, decisionId, outcome}` viaja en el prompt del wake): sigue la sección 0 de `/home/manu/proyectos/paperclip/ops-local/ceo-supervisor/playbooks/desbloqueo.md` (`SUP decision <decisionId>`, ejecutar `action` con tu credencial, comentar «Aplicado por decisión del propietario: <opción>», `SUP ack-decision <id> --outcome acted|noop`; si `executable` es `false`, no hacer nada) y después continúa con la sección 1.
+Si `$PAPERCLIP_WAKE_REASON` es `decision_decided` (el payload `{issueId, decisionId, outcome}` viaja en el prompt del wake): sigue la sección 0 de `/home/manu/proyectos/paperclip/ops-local/ceo-supervisor/playbooks/desbloqueo.md` (empieza con `SUP decision` sin argumento; `claimed` → ejecutar `action.patch` → `acted`/`noop`; si `executable` es `false`, no hacer nada; respeta `capabilities.decisionApply`) y después continúa con la sección 1.
 
 ## 1. Inicio
 
@@ -42,36 +42,37 @@ Una señal puede cubrir varias PRs: el veredicto vale solo si todas cumplen. El 
 
 Si `detail.previousVerdict.head` coincide con el head actual y solo cambió `mergeEpoch` (se mergeó algo en el proyecto): repite solo `git merge-tree` contra la base actual y la simulación de cadena.
 
-- Si el veredicto no cambia: `SUP ack <key> --outcome noop --cause verdict_unchanged --verdict <el mismo> --head <sha>`, sin comentario ni Decisión nuevos.
-- Si cambia: cancela la Decisión anterior (`POST /api/decisions/<previousVerdict.decisionId>/cancel` con `{}`) y sigue como veredicto nuevo (secciones 4–6).
+- Si el veredicto no cambia: con `previousVerdict.verdict` `NO_LISTA`, `SUP ack <key> --outcome noop --cause verdict_unchanged --verdict NO_LISTA --head <sha>`, sin comentario ni Decisión. Con `LISTA`: si la capacidad `merge` está activa y no hay ya un merge de ese head (`SUP merge` lo rechaza con 4 «ya se mergeó»), **ve al paso 4 de la sección 4** (`SUP merge`) con el ack `--verdict LISTA --head <sha> --recheck-min 60` previo, sin comentario ni Decisión `merge_ready` nuevos; si no, `SUP ack <key> --outcome noop --cause verdict_unchanged --verdict LISTA --head <sha>`.
+- Si cambia: cancela la Decisión anterior (`POST /api/decisions/<previousVerdict.decisionId>/cancel` con `{}`) y sigue como veredicto nuevo (secciones 4 a 6).
 
 ## 4. Veredicto `LISTA`
 
-Las siete comprobaciones de la sección 3 del comando superadas sobre el head exacto. En este orden:
+`SUP pending` devuelve `capabilities`; `merge` activa = modo `act` y `capabilities.merge` true. Las siete comprobaciones de la sección 3 del comando superadas sobre el head exacto. En este orden, **por cada head** (una señal con varias PRs repite todo por head):
 
 1. Comentario en la tarea: `POST /api/issues/<id>/comments` con el cuerpo «Comentario de veredicto LISTA» de la sección 9.
-2. `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha>` (obligatorio antes de mergear: `SUP merge` exige este ack; en `shadow` se repite en el paso 4 con `--decision-id`).
-3. **Modo `shadow`:** Decisión `ceo.merge_ready` (sección 9), **después** del comentario; `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha> --decision-id <id>`. Manu mergea.
-4. **Modo `act`:** `SUP merge <NSS-n> --head <sha>` (hace `gh pr merge <N> -R <repo> --merge --match-head-commit <sha>` tras comprobar modo, QA PASS, head vigente de la PR, PR OPEN/MERGEABLE, checks verdes, un solo merge por head y máx. 10 en 24 h; NUNCA ejecutes `gh pr merge` tú). Códigos de salida:
+2. `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha> --recheck-min 60` (obligatorio antes de mergear: `SUP merge` exige que el **último** veredicto de la tarea sea LISTA sobre ese head y de menos de 2 h; el `--recheck-min 60` evita que la señal se pierda si el run muere antes de terminar: reaparece a la hora).
+3. **Capacidad `merge` inactiva (modo `shadow` o `capabilities.merge=false`):** Decisión `ceo.merge_ready` (sección 9), **después** del comentario; `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha> --decision-id <id>`. Manu mergea.
+4. **Capacidad `merge` activa:** `SUP merge <NSS-n> --head <sha>` (comprueba modo/capacidad, QA PASS, head vigente de la PR, OPEN, rama base = `defaultRef` del workspace, MERGEABLE, ≥1 check y todos verdes, sin bloqueadores abiertos, sin `hold` del propietario, último veredicto LISTA <2 h, un solo merge por head, máx. 10 en 24 h; con `UNKNOWN` reintenta 3×20 s; NUNCA ejecutes `gh pr merge` tú). Códigos de salida:
    - `0`: mergeada y puerta de QA/merge cerrada. Decisión informativa `ceo.merged` (sección 9) y `SUP ack <key> --outcome acted --cause merge_ready --verdict LISTA --head <sha> --decision-id <id>`.
-   - `6`: mergeada, pero la puerta no se cerró en 120 s. **No reintentes.** Decisión `ceo.merged` y `SUP ack <key> --outcome acted --cause merge_ready --verdict LISTA --head <sha> --decision-id <id> --note "merge escrito, puerta sin cerrar (exit 6)"`.
-   - `4` (guarda no cumplida) o `5` (fallo de `gh`): no se ha mergeado nada. Vuelve al comportamiento de `shadow`: Decisión `ceo.merge_ready` (Manu mergea) y `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha> --decision-id <id> --note "<salida de merge>"`.
-   - Si una señal cubre varias PRs (varios heads), ejecuta `SUP merge` por cada head, en el orden de la cadena simulada; si alguna falla con 4/5, las siguientes no se mergean y todo vuelve al comportamiento de `shadow` para las restantes.
+   - `6`: mergeada, pero la puerta no se cerró en 120 s. **No reintentes.** Decisión `ceo.merged` y el mismo `ack` con `--note "merge escrito, puerta sin cerrar (exit 6)"`.
+   - `4` con `retry: true` en la salida (checks pendientes o mergeabilidad `UNKNOWN`): no hay Decisión; `SUP ack <key> --outcome noop --cause merge_ready --verdict LISTA --head <sha> --recheck-min 20 --note "<motivo>"` (la señal vuelve en 20 min y se reintenta).
+   - Otro `4` (guarda no cumplida) o `5` (fallo de `gh`): no se ha mergeado nada. Comportamiento de `shadow`: Decisión `ceo.merge_ready` (Manu mergea) y `SUP ack … --decision-id <id> --note "<salida de merge>"`.
+   - Varias PRs: `SUP merge` por cada head en el orden de la cadena simulada; si alguna falla con 4/5 las siguientes no se mergean y esas vuelven al comportamiento de `shadow`.
 
 ## 5. Veredicto `NO_LISTA`
 
 Defecto confirmado con file:line, CI rojo, conflicto con la base o criterio incumplido. Causa del `ack`: `merge_defect`, `merge_conflict` o `merge_ci_red` (para criterio incumplido, `merge_defect`).
 
-- **Modo `shadow`:**
+- **Capacidad `return` inactiva (modo `shadow` o `capabilities.return=false`):**
   1. Comentario en la tarea (`POST /api/issues/<id>/comments`) con el veredicto y los defectos.
   2. Decisión `ceo.merge_not_ready` con `metadata.returned=false`.
   3. `SUP ack <key> --outcome commented --cause <merge_defect|merge_conflict|merge_ci_red> --verdict NO_LISTA --head <sha> --decision-id <id>`
-- **Modo `act`:**
+- **Capacidad `return` activa:**
   1. Escribe el cuerpo en un fichero (en `~/.cache/ceo-triage/<PAPERCLIP_RUN_ID>/`). El cuerpo dice: defectos con file:line (o check fallido con nombre y URL, o ficheros en conflicto de merge-tree), «el QA PASS anterior deja de valer», misma rama y misma PR, `merge` de la base en la rama sin rebase y nuevo handoff.
   2. `SUP return <NSS-n> --head <sha> --body-file <ruta>`. No comentes aparte: el `PATCH` del comando ya lleva el comentario («**Triaje de merge (CEO): NO LISTA**» + tu cuerpo).
   3. Decisión `ceo.merge_not_ready` con `metadata.returned=true` y `body` con «devuelta al Engineer <nombre>».
   4. `SUP ack <key> --outcome acted --cause <merge_defect|merge_conflict|merge_ci_red> --verdict NO_LISTA --head <sha> --decision-id <id>`
-  5. Si `return` falla con código 4 o 5 (nada escrito): comentario en la tarea con el veredicto, Decisión `ceo.owner_action` y `SUP ack <key> --outcome escalated --cause <la misma causa> --verdict NO_LISTA --head <sha> --decision-id <id> --recheck-min 4320 --note "<salida de return>"`.
+  5. Si `return` falla con código 4 o 5 (nada escrito) o la capacidad `return` está inactiva: comentario en la tarea con el veredicto (los defectos, no una ruta) y Decisión `ceo.owner_action` cuyo `body` **incluye el texto íntegro del cuerpo de la devolución** (`~/.cache/ceo-triage/<RUN_ID>/` se borra al cerrar); después `SUP ack <key> --outcome escalated --cause <la misma causa> --verdict NO_LISTA --head <sha> --decision-id <id> --recheck-min 4320 --note "<salida de return>"`. Si el error de `return` menciona `final_participant_required` o la tarea ya está `blocked`: no reintentes nunca.
   6. Si `return` sale con código 6 (escrito, verificación dudosa): **no comentes ni escales**; la tarea ya se devolvió. Sigue con los pasos 3 y 4 y anota el 6 en `--note` del `ack`.
 
 ## 6. Veredicto `NO_REVISADA`
@@ -83,7 +84,7 @@ Sin tiempo, sin revisor, sin repo local o git < 2.38. Decisión `ceo.owner_actio
 ## 7. Reglas
 
 - Nunca `PATCH status:"in_review"`, ni cambies la configuración, instrucciones o permisos de ningún agente.
-- Nunca `gh pr merge` ni push directo, no comentes en GitHub, no despliegues. No entres en Netcup. El único merge permitido es `SUP merge` (modo `act`, veredicto `LISTA` ya registrado con `ack`). Nunca leas el token de board: las acciones de board solo por `SUP return|merge|cancel-run`.
+- Nunca `gh pr merge` ni push directo, no comentes en GitHub, no despliegues. No entres en Netcup. El único merge permitido es `SUP merge` (capacidad `merge` activa, veredicto `LISTA` ya registrado con `ack`). Nunca leas el token de board: las acciones de board solo por `SUP return|merge|cancel-run`, y solo si su capacidad está activa.
 - Nunca apruebes la etapa de aprobación ni la cierres a `done`.
 - El veredicto vale solo para el head citado.
 - No toques una tarea con run vivo.
@@ -150,9 +151,9 @@ Creación de Decisiones: `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPA
 {"title": "Mergeada: NSS-947 · nosolosoft/pathtime#197",
  "body": "<el comentario de veredicto + resultado de `SUP merge` (puerta cerrada: sí/no)>",
  "ruleKey": "ceo.merged",
- "idempotencyKey": "ceo.merged:<issueId>:<heads>",
- "expiresAt": "<ahora + 48 h>", "continuationPolicy": "none",
- "metadata": {"issueId": "<uuid>", "identifier": "NSS-947", "heads": "<heads unidos por coma>", "signalKey": "<key>"},
+ "idempotencyKey": "ceo.merged:<issueId>:<head de esta PR>",
+ "expiresAt": "<ahora + 24 h>", "continuationPolicy": "none",
+ "metadata": {"issueId": "<uuid>", "identifier": "NSS-947", "heads": "<head de esta PR>", "signalKey": "<key>"},
  "options": [
   {"id": "ok", "label": "Enterado", "style": "primary", "effects": []},
   {"id": "disagree", "label": "No debió mergearse", "style": "default", "effects": []}]}
@@ -177,6 +178,6 @@ Creación de Decisiones: `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPA
   {"id": "self", "label": "Lo hago yo", "style": "default", "effects": []}]}
 ```
 
-Reglas: máximo dos alternativas (`alt1`, `alt2`); cada opción distinta de `self` lleva su entrada en `metadata.actions` con la acción exacta (`patch`, `interactionRespond`, `documentPut` o `command` de `SUP`); sin efectos de Decisión. Si solo el propietario puede actuar (Netcup, producto sin respuesta concreta, nada que tú puedas ejecutar): solo `self` («Lo hago yo», primary) y `skip` («Ahora no»), sin `actions` y con `continuationPolicy: "none"`.
+Reglas: máximo dos alternativas (`alt1`, `alt2`); cada opción distinta de `self` lleva su entrada en `metadata.actions` con **solo** `issueId`, `expect` y `patch` (ver la plantilla de `desbloqueo.md` §10: `expect` = `{status, assigneeAgentId}` actuales; el `patch` solo admite `status` `todo`|`blocked`, `assigneeAgentId`, `comment`, `unblockDescriptor`). Si solo el propietario puede actuar (Netcup, producto sin respuesta concreta, nada que encaje en un `PATCH`): solo `self` («Lo hago yo», primary) y `skip` («Ahora no»), sin `actions` y con `continuationPolicy: "none"`.
 
 Respuestas: 201 creada; 409 por reutilizar `idempotencyKey` con otro contenido (cancelar la anterior y crear con la clave más el sufijo `:r2`); 429 al superar 50 abiertas (anotar en `--note` y seguir sin Decisión).

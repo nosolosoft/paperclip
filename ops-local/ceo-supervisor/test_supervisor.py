@@ -206,7 +206,6 @@ class NewBehaviour(unittest.TestCase):
         self.assertEqual(sim.pending('unblock', T0 + MIN), [])
         un = s.build_unattended(sim.state, 'shadow', T0 + MIN, 0, {}, None)
         self.assertEqual([u['reason'] for u in un], ['ceo_timeout'])
-        self.assertEqual(s.PENDING_LIMIT['merge'], 2)
 
     def test_recheck_resets_dispatch_counter(self):
         sim = Sim().tick(snap(issue(status='blocked', agent='')), T0)
@@ -350,7 +349,7 @@ class CliTests(unittest.TestCase):
         os.symlink(outside, link)
         self.assertEqual(self.run_return(body=link)[0], 4)
         # el propio auth.json y credenciales
-        for bad in ('x SECRETTOKEN123 y', 'Authorization: Bearer abc', 'ghp_abcdef', 'sk-abcdef'):
+        for bad in ('x SECRETTOKEN123 y', 'Authorization: Bearer ' + 'a' * 30, 'ghp_' + 'a' * 30, 'sk-' + 'a' * 30):
             open(self.body, 'w').write(bad)
             self.assertEqual(self.run_return()[0], 4, bad)
         open(self.body, 'w').write('ok')
@@ -430,18 +429,25 @@ class BoardCmdTests(unittest.TestCase):
         self.json_dumps = self.json.dumps
         s.run_gh = self.fake_gh
         self.gh_calls = []
-        self.pr = dict(headRefOid='b' * 40, state='OPEN', mergeable='MERGEABLE', mergeStateStatus='CLEAN',
+        self.pr = dict(headRefOid='b' * 40, baseRefName='develop', state='OPEN', mergeable='MERGEABLE', mergeStateStatus='CLEAN',
                        statusCheckRollup=[{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
                                           {'context': 'x', 'state': 'SUCCESS'}])
+        self.refs = [['develop']]
+        self.hold = False
+        self.blockers = False
+        self.cur = ['todo', '', 'f']
         self.merge_rc = 0
         self.closed = True
         st = s.empty_state()
         st['mode'] = 'act'
         s.save_state(st)
         s.append_ack(dict(type='ack', at=s.time.time(), issueId='iid', verdict='LISTA', head='b' * 40, kind='merge'))
-        self.run_row = ['running', ENG, '200', self.PID, '0']
+        self.run_row = ['running', ENG, '200', self.PID, '0', '']
+        self.XID = '88888888-8888-8888-8888-888888888888'
         self.dec_rows = [[self.DID, 'decided', 'apply', 'ceo.owner_action', 'standing',
-                          '{"actions":{"apply":{"issueId":"x","patch":{"status":"todo"}}},"issueId":"x"}', 'NSS-1']]
+                          '{"actions":{"apply":{"issueId":"%s","patch":{"status":"todo"},"expect":{"status":"todo"}}},"issueId":"%s"}'
+                          % (self.XID, self.XID), 'NSS-1']]
+        self.pr_after = 'OPEN'
 
     def tearDown(self):
         s.run_gh = self.orig_gh
@@ -450,6 +456,8 @@ class BoardCmdTests(unittest.TestCase):
     def fake_gh(self, args, timeout=90):
         self.gh_calls.append(args)
         if args[:2] == ['pr', 'view']:
+            if args[-1] == 'state,mergeCommit':
+                return 0, self.json.dumps(dict(state=self.pr_after)), ''
             return 0, self.json.dumps(self.pr), ''
         return self.merge_rc, '', 'boom' if self.merge_rc else ''
 
@@ -461,6 +469,14 @@ class BoardCmdTests(unittest.TestCase):
         return CliTests.run_return(self, head, body)
 
     def fake_q(self, sql):
+        if '/*ws*/' in sql:
+            return self.refs
+        if '/*hold*/' in sql:
+            return [['1']] if self.hold else []
+        if '/*blockers*/' in sql:
+            return [['1']] if self.blockers else []
+        if '/*cur*/' in sql:
+            return [self.cur]
         if 'from agents' in sql:
             return [['idle']]
         if 'select status, coalesce(assignee_agent_id' in sql:
@@ -522,9 +538,56 @@ class BoardCmdTests(unittest.TestCase):
         self.pr['statusCheckRollup'] = [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]
         bad.append(self.merge())
         self.pr['statusCheckRollup'] = []
+        bad.append(self.merge())
+        self.pr['statusCheckRollup'] = [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]
+        self.pr['baseRefName'] = 'main'
+        bad.append(self.merge())
+        self.pr['baseRefName'] = 'develop'
+        self.pr['mergeable'] = 'UNKNOWN'
+        bad.append(self.merge())
+        self.pr['mergeable'] = 'MERGEABLE'
+        self.refs = []
+        bad.append(self.merge())
+        self.refs = [['develop']]
+        self.hold = True
+        bad.append(self.merge())
+        self.hold = False
+        self.blockers = True
+        bad.append(self.merge())
+        self.blockers = False
+        # veredicto más reciente distinto de LISTA, o con más de 2 h
+        s.append_ack(dict(type='ack', at=s.time.time(), issueId='iid', verdict='NO_LISTA', head='b' * 40, kind='merge'))
+        bad.append(self.merge())
         self.assertEqual(bad, [4] * len(bad))
         self.assertEqual(self.merged_calls(), [])
         self.assertEqual([a for a in s.read_acks() if a['type'] == 'merge'], [])
+        s.append_ack(dict(type='ack', at=s.time.time() - 3 * 3600, issueId='iid', verdict='LISTA', head='b' * 40, kind='merge'))
+        self.assertEqual(self.merge(), 4)
+        s.append_ack(dict(type='ack', at=s.time.time(), issueId='iid', verdict='LISTA', head='b' * 40, kind='merge'))
+        self.assertEqual(self.merge(), 0)
+
+    def test_merge_timeout_but_merged(self):
+        self.merge_rc = 124
+        self.pr_after = 'MERGED'
+        self.assertEqual(self.merge(), 0)
+        self.assertEqual(len([a for a in s.read_acks() if a['type'] == 'merge']), 1)
+
+    def test_capabilities(self):
+        import os
+        self.cfg['capabilities'] = dict(merge=False, cancelRun=False, **{'return': False})
+        self.json.dump(self.cfg, open(os.environ['CEO_SUPERVISOR_CONFIG'], 'w'))
+        self.assertEqual(self.merge(), 4)
+        self.assertEqual(self.call('cancel-run', self.RUN)[0], 4)
+        self.assertEqual(self.run_return()[0], 4)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.merged_calls(), [])
+        self.cfg['mode'] = 'shadow'
+        self.json.dump(self.cfg, open(os.environ['CEO_SUPERVISOR_CONFIG'], 'w'))
+        self.assertFalse(any(s.capabilities(self.cfg).values()))
+        self.cfg['mode'] = 'act'
+        self.assertEqual(s.capabilities(self.cfg), dict(unblock=True, merge=False, cancelRun=False, decisionApply=True,
+                                                         **{'return': False}))
+
 
     def test_merge_needs_lista_ack_and_cap(self):
         import os
@@ -554,11 +617,18 @@ class BoardCmdTests(unittest.TestCase):
         self.assertEqual(self.call('cancel-run', self.RUN)[0], 4)  # ya cancelado
         self.calls.clear()
         other = '77777777-7777-7777-7777-777777777777'
-        for row in (['queued', ENG, '300', self.PID, '0'], ['running', ENG, '100', self.PID, '0'],
-                    ['running', ENG, '300', self.PID, '2'], ['running', ENG, '300', 'otro', '0'],
-                    ['running', self.cfg['ceoAgentId'], '300', self.PID, '0']):
+        for row in (['queued', ENG, '300', self.PID, '0', ''], ['running', ENG, '100', self.PID, '0', ''],
+                    ['running', ENG, '300', self.PID, '2', ''], ['running', ENG, '300', 'otro', '0', ''],
+                    ['running', self.cfg['ceoAgentId'], '300', self.PID, '0', '']):
             self.run_row = row
             self.assertEqual(self.call('cancel-run', other)[0], 4, row)
+        self.run_row = ['running', ENG, '300', self.PID, '0', '4242']
+        orig = s.live_descendants
+        s.live_descendants = lambda p: [4300]  # el run tiene un flock/ssh hijo vivo
+        try:
+            self.assertEqual(self.call('cancel-run', other)[0], 4)
+        finally:
+            s.live_descendants = orig
         self.assertEqual(self.call('cancel-run', 'zz')[0], 4)
         self.assertEqual(self.calls, [])
 
@@ -597,6 +667,46 @@ class BoardCmdTests(unittest.TestCase):
         self.dec_rows = []
         self.assertEqual(self.call('decision', self.DID)[0], 2)
         self.assertEqual(self.call('ack-decision', self.DID, '--outcome', 'noop')[0], 2)
+
+    def test_decision_revalidation(self):
+        view = lambda: self.json.loads(self.call('decision', self.DID)[1])
+        self.assertTrue(view()['executable'])
+        self.cur = ['blocked', '', 'f']  # la tarea cambió
+        self.assertFalse(view()['executable'])
+        self.cur = ['todo', '', 't']  # run vivo
+        self.assertIn('run_vivo', view()['reason'])
+        self.cur = ['todo', '', 'f']
+        base = self.json.loads(self.dec_rows[0][5])
+        for mut in (lambda a: a['patch'].update(status='in_review'), lambda a: a['patch'].update(executionPolicy=None),
+                    lambda a: a.update(issueId='99999999-9999-9999-9999-999999999999'), lambda a: a.update(extra=1)):
+            md = self.json.loads(self.json.dumps(base))
+            mut(md['actions']['apply'])
+            self.dec_rows[0][5] = self.json.dumps(md)
+            self.assertFalse(view()['executable'])
+        self.dec_rows[0][5] = self.json.dumps(base)
+        self.assertTrue(view()['executable'])
+        self.assertEqual(self.call('ack-decision', self.DID, '--outcome', 'claimed')[0], 0)
+        self.assertEqual(self.call('ack-decision', self.DID, '--outcome', 'claimed')[0], 2)
+        self.assertFalse(view()['executable'])
+        self.assertEqual(self.call('ack-decision', self.DID, '--outcome', 'acted')[0], 0)
+        self.cfg['capabilities'] = dict(decisionApply=False)
+        self.json.dump(self.cfg, open(__import__('os').environ['CEO_SUPERVISOR_CONFIG'], 'w'))
+        self.assertFalse(view()['executable'])
+
+    def test_decisions_unapplied_and_return_stuck(self):
+        rows = [('d1', 'NSS-1', 1000), ('d2', 'NSS-2', 1000), ('d3', 'NSS-3', 2500)]
+        acks = [dict(type='decision_ack', decisionId='d2', outcome='acted'), dict(type='decision_ack', decisionId='d3', outcome='claimed')]
+        self.assertEqual([d['id'] for d in s.decisions_unapplied(rows, acks, 3000)], ['d1'])
+        st = s.empty_state()
+        st['qaWatch']['i1'] = dict(identifier='NSS-9', head='a' * 40, returnedAt=1000.0, inReviewAt=None, missing=False)
+        s.update_qa_watch(st, {'i1': dict(status='blocked', ok=False, verdict='pass', fpr=False)}, 2000.0)
+        un = s.build_unattended(st, 'act', 2000.0, 0, {}, None)
+        self.assertEqual([(u['identifier'], u['reason']) for u in un], [('NSS-9', 'return_stuck')])
+        s.update_qa_watch(st, {'i1': dict(status='in_progress', ok=False, verdict='pass', fpr=True)}, 2100.0)
+        self.assertTrue(st['qaWatch']['i1']['stuck'])
+        st['secretKeys'] = ['ANTHROPIC_OAUTH_TOKEN']
+        reasons = [u['reason'] for u in s.build_unattended(st, 'observe', 2100.0, 0, {}, None)]
+        self.assertIn('secret_in_adapter_config', reasons)
 
     def test_decision_wake_is_not_a_problem_for_fire(self):
         st = dict(route='unblock', status='done', live=True, assignedToCeo=True, hidden=False,

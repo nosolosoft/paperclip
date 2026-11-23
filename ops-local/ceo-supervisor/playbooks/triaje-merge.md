@@ -9,8 +9,9 @@ Te ha despertado el detector con un comentario en tu tarea permanente «Supervis
 1. Ejecuta `SUP pending --route merge`.
 2. Lee `mode`. Con `"observe"`: `PATCH` de tu tarea propia a `done` («modo observe») y termina.
 3. Si el comando sale con código 3 (`detector parado`): comenta eso en tu tarea propia, ciérrala a `done` y termina.
+   Código de salida 2 de `ack` sobre una señal en la que ya actuaste: es normal (el detector la cerró mientras actuabas). No reintentes ni escales por ello.
 4. Cancela cada entrada de `staleDecisions`: `POST /api/decisions/<id>/cancel` con cuerpo `{}`. Si el servidor rechaza la cancelación, déjala (caduca a las 48 h) y sigue.
-5. Trata las señales que devuelve `pending` (como máximo 4); las restantes (`remaining`) quedan sin `ack` y se vuelven a disparar.
+5. Trata las señales que devuelve `pending` (como máximo 2); las restantes (`remaining`) quedan sin `ack` y se vuelven a disparar (como máximo 3 avisos por señal; después pasa a «sin atender»).
 
 Credencial: solo `Authorization: Bearer $PAPERCLIP_API_KEY` y `X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID` contra `$PAPERCLIP_API_URL`. Prohibido leer `~/.paperclip/auth.json`.
 
@@ -61,13 +62,14 @@ Defecto confirmado con file:line, CI rojo, conflicto con la base o criterio incu
   2. `SUP return <NSS-n> --head <sha> --body-file <ruta>`. No comentes aparte: el `PATCH` del comando ya lleva el comentario («**Triaje de merge (CEO): NO LISTA**» + tu cuerpo).
   3. Decisión `ceo.merge_not_ready` con `metadata.returned=true` y `body` con «devuelta al Engineer <nombre>».
   4. `SUP ack <key> --outcome acted --cause <merge_defect|merge_conflict|merge_ci_red> --verdict NO_LISTA --head <sha> --decision-id <id>`
-  5. Si `return` falla (códigos 4 o 5): comentario en la tarea con el veredicto, Decisión `ceo.owner_action` y `SUP ack <key> --outcome escalated --cause <la misma causa> --verdict NO_LISTA --head <sha> --decision-id <id> --note "<salida de return>"`.
+  5. Si `return` falla con código 4 o 5 (nada escrito): comentario en la tarea con el veredicto, Decisión `ceo.owner_action` y `SUP ack <key> --outcome escalated --cause <la misma causa> --verdict NO_LISTA --head <sha> --decision-id <id> --recheck-min 4320 --note "<salida de return>"`.
+  6. Si `return` sale con código 6 (escrito, verificación dudosa): **no comentes ni escales**; la tarea ya se devolvió. Sigue con los pasos 3 y 4 y anota el 6 en `--note` del `ack`.
 
 ## 6. Veredicto `NO_REVISADA`
 
 Sin tiempo, sin revisor, sin repo local o git < 2.38. Decisión `ceo.owner_action` y:
 
-`SUP ack <key> --outcome escalated --cause merge_not_reviewed --verdict NO_REVISADA --decision-id <id>`
+`SUP ack <key> --outcome escalated --cause merge_not_reviewed --verdict NO_REVISADA --decision-id <id> --recheck-min 4320`
 
 ## 7. Reglas
 

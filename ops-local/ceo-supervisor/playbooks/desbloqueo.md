@@ -10,7 +10,8 @@ Te ha despertado el detector con un comentario en tu tarea permanente «Supervis
 2. Lee `mode`.
 3. Si no hay señales (`signals` vacío) o `mode` es `"observe"`: `PATCH` de tu tarea propia a `done` con el comentario «sin señales» o «modo observe» y termina. Sin más escrituras.
 4. Si el comando sale con código 3 (`detector parado`): comenta eso en tu tarea propia, ciérrala a `done` y termina.
-5. Si `remaining` > 0 tras tratar las señales devueltas, déjalas sin `ack`: el detector te volverá a despertar.
+5. Si `remaining` > 0 tras tratar las señales devueltas, déjalas sin `ack`: el detector te volverá a despertar (como máximo 3 avisos por señal; después pasa a «sin atender» y deja de avisar).
+6. Código de salida 2 de `ack` sobre una señal en la que ya actuaste: es normal (el detector la cerró mientras actuabas, o la clave no estaba vigente). No reintentes ni escales por ello; el `ack` queda registrado igualmente.
 
 ## 2. Credencial
 
@@ -27,7 +28,7 @@ Para cada señal, antes de actuar, lee:
 - Los 5 últimos comentarios.
 - Los runs y wakes de la tarea: `heartbeat_runs.error` y `agent_wakeup_requests.reason`.
 
-Si la tarea tiene ahora un run vivo (`queued`, `running`, `scheduled_retry`) o un wake en cola: no la toques. `SUP ack <key> --outcome noop --cause other --note "run vivo"`.
+Si la tarea tiene ahora un run vivo (`queued`, `running`, `scheduled_retry`) o un wake en cola: no la toques. `SUP ack <key> --outcome noop --cause other --recheck-min 15 --note "run vivo"` (sin `--recheck-min` la señal no volvería a avisar nunca).
 
 ## 4. Modo `shadow`
 
@@ -99,7 +100,9 @@ Si no lo hay, anótalo en `--note` del `ack`.
 
 Crea la Decisión `ceo.owner_action` con la plantilla de la sección 10 (el cuerpo lleva: qué pasa, evidencia, opciones exactas con la recomendada marcada, comando o enlace). Después:
 
-`SUP ack <key> --outcome escalated --cause <etiqueta> --decision-id <id>`
+`SUP ack <key> --outcome escalated --cause <etiqueta> --decision-id <id> --recheck-min 4320`
+
+(`--recheck-min 4320` = 72 h: si Manu no actúa, la señal vuelve a avisar cuando caduque la Decisión.)
 
 Respuestas de la API: 201 creada; 409 por reutilizar `idempotencyKey` con otro contenido (cancela la anterior con `POST /api/decisions/<id>/cancel` y cuerpo `{}`, y crea con la clave más el sufijo `:r2`); 429 al superar 50 abiertas (anótalo en `--note` y sigue sin Decisión).
 

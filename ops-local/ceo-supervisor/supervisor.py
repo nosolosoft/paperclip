@@ -31,11 +31,15 @@ MERGE_SETTLE_MIN = 10
 FIRE_MIN_INTERVAL_SEC = {'unblock': 300, 'merge': 600}
 CEO_TIMEOUT_MIN = {'unblock': 45, 'merge': 120}
 LOOP_MAX = 2
-PENDING_LIMIT = {'unblock': 6, 'merge': 4}
+PENDING_LIMIT = {'unblock': 6, 'merge': 2}
 STATE_STALE_MIN = 10
 NO_RUN_WAIT_SEC = 300
 NO_RUN_MAX = 2
 RETURN_MAX_24H = 6
+DISPATCH_MAX = 3  # disparos sin ack antes de dejar de insistir (pasa a unattended/ceo_timeout)
+TOMBSTONE_SEC = 1800  # una clave borrada sigue aceptando `ack` este tiempo
+RETURN_VERIFY_SEC = 20
+INTERACTION_KIND = 'ask_user_questions'
 
 ROUTES = ('unblock', 'merge')
 MODES = ('observe', 'shadow', 'act')
@@ -196,14 +200,16 @@ def snapshot(cfg):
         if not sid or not UUID_RE.match(sid):
             standing[route] = None
             continue
-        rows = q(f"select status from issues where company_id='{co}' and id='{sid}'")
-        status = rows[0][0] if rows else None
+        rows = q(f"""select status, coalesce(assignee_agent_id::text,''), (hidden_at is not null)
+                     from issues where company_id='{co}' and id='{sid}'""")
+        status, assignee, hidden = (rows[0][0], rows[0][1], rows[0][2] == 't') if rows else (None, '', False)
         wake = q(f"""select status, coalesce(reason,''), extract(epoch from created_at)::bigint
                      from agent_wakeup_requests where company_id='{co}' and agent_id='{ceo}' and payload->>'issueId'='{sid}'
                      order by created_at desc limit 1""")
         run = q(f"""select max(extract(epoch from created_at))::bigint from heartbeat_runs
                     where company_id='{co}' and agent_id='{ceo}' and (issue_id::text='{sid}' or context_snapshot->>'issueId'='{sid}')""")
         standing[route] = dict(route=route, id=sid, identifier=sc.get('identifier', ''), status=status, live=sid in busy,
+                               assignedToCeo=(assignee == ceo), hidden=hidden,
                                lastWake=(dict(status=wake[0][0], reason=wake[0][1], at=int(wake[0][2])) if wake else None),
                                lastRunAt=(int(run[0][0]) if run and run[0][0] else None))
 
@@ -257,7 +263,7 @@ def compute_signals(snap, state, now, cfg):
         # blocked
         if status == 'blocked':
             bseen.setdefault(iid, now)
-            if not ob:
+            if not ob and iid not in snap['busy']:
                 if not snap['blockers'].get(iid):
                     free.pop(iid, None)
                     timing = dict(dueDelay=0)
@@ -265,7 +271,7 @@ def compute_signals(snap, state, now, cfg):
                     f = free.setdefault(iid, now)
                     timing = dict(dueAt=f + FREE_MIN * 60)
                 cands.append(_cand(cfg, i, 'blocked', 'unblock', f"blocked:{iid}:{int(bseen[iid])}", **timing))
-            else:
+            elif ob:
                 free.pop(iid, None)
         else:
             bseen.pop(iid, None)
@@ -278,7 +284,8 @@ def compute_signals(snap, state, now, cfg):
                                dueDelay=MERGE_SETTLE_MIN * 60))
     for x in snap['interactions']:
         i = issues.get(x['issueId'])
-        if i and i['identifier'] not in exclude and x['policy'] == 'anyone' and not x['addressee']:
+        if (i and i['identifier'] not in exclude and x['policy'] == 'anyone' and not x['addressee']
+                and x['kind'] == INTERACTION_KIND and x['issueId'] not in snap['busy']):
             cands.append(_cand(cfg, i, 'interaction', 'unblock', f"interaction:{x['id']}",
                                detail_extra=dict(interactionId=x['id']), dueDelay=0))
     for r in snap['longRuns']:
@@ -293,6 +300,11 @@ def compute_signals(snap, state, now, cfg):
 
 
 # ---------------------------------------------------------------- ciclo de vida (puro)
+def _reset_dispatch(e):
+    e['firstDispatchedAt'] = None
+    e['dispatchCount'] = 0
+
+
 def apply_lifecycle(state, cands, acks, now, mode):
     old = state.get('signals') or {}
     new = {}
@@ -301,24 +313,33 @@ def apply_lifecycle(state, cands, acks, now, mode):
         if e is None:
             due = c['dueAt'] if c.get('dueAt') is not None else now + c.get('dueDelay', 0)
             e = dict(kind=c['kind'], route=c['route'], issueId=c['issueId'], firstSeen=now, dueAt=due,
-                     dispatchedAt=None, ack=None, looped=False)
+                     firstDispatchedAt=None, dispatchCount=0, ack=None, looped=False)
             n = sum(1 for a in acks if a.get('type') == 'ack' and a.get('outcome') == 'acted'
                     and a.get('issueId') == c['issueId'] and a.get('kind') == c['kind'] and a.get('at', 0) > now - 86400)
             e['looped'] = n >= LOOP_MAX
+        elif 'dispatchCount' not in e:  # estado antiguo
+            e['firstDispatchedAt'] = e.pop('dispatchedAt', None)
+            e['dispatchCount'] = 1 if e['firstDispatchedAt'] else 0
         for f in ('identifier', 'project', 'status', 'title', 'assigneeAgentId', 'detail'):
             e[f] = c[f]
         new[c['key']] = e
+    # lápidas: claves que acaban de desaparecer siguen aceptando `ack` un rato (el CEO actúa y el detector las borra)
+    tomb = {k: v for k, v in (state.get('tombstones') or {}).items() if v['until'] > now and k not in new}
+    for k, e in old.items():
+        if k not in new:
+            tomb[k] = dict(issueId=e['issueId'], kind=e['kind'], until=now + TOMBSTONE_SEC)
+    state['tombstones'] = tomb
     for e in new.values():
         a = e['ack']
         if a and a.get('recheckAt') and a['recheckAt'] <= now:
             e['ack'] = None
-            e['dispatchedAt'] = None
+            _reset_dispatch(e)
     if mode == 'act' and state.get('mode') != 'act':
         for e in new.values():
             a = e['ack']
             if e['route'] == 'unblock' and a and a.get('outcome') == 'noop' and a.get('mode') != 'act':
                 e['ack'] = None
-                e['dispatchedAt'] = None
+                _reset_dispatch(e)
     state['mode'] = mode
     state['signals'] = new
     return new
@@ -326,14 +347,18 @@ def apply_lifecycle(state, cands, acks, now, mode):
 
 def pending_signals(state, route, now):
     out = [(k, e) for k, e in (state.get('signals') or {}).items()
-           if e['route'] == route and e['dueAt'] <= now and e['ack'] is None and not e['looped']]
+           if e['route'] == route and e['dueAt'] <= now and e['ack'] is None and not e['looped']
+           and e.get('dispatchCount', 0) < DISPATCH_MAX]
     out.sort(key=lambda ke: (ke[1]['firstSeen'], ke[0]))
     return out
 
 
 # ---------------------------------------------------------------- disparo (puro)
+FIREABLE = ('done', 'blocked', 'todo', 'in_progress')
+
+
 def decide_fire(standing, pending_count, last_fire, now):
-    """standing: {route,status,live,lastWake{status,reason,at},lastRunAt}; last_fire: {at,noRun} o None.
+    """standing: {route,status,live,assignedToCeo,hidden,lastWake{status,reason,at},lastRunAt}; last_fire: {at,noRun} o None.
     Devuelve 'fire', 'wait' o 'stuck:<motivo>'."""
     if pending_count <= 0:
         return 'wait'
@@ -341,6 +366,12 @@ def decide_fire(standing, pending_count, last_fire, now):
         return 'stuck:cancelled'
     if standing['live']:
         return 'wait'
+    if not standing.get('assignedToCeo', True):
+        return 'stuck:not_assigned_to_ceo'
+    if standing.get('hidden'):
+        return 'stuck:hidden'
+    if standing['status'] not in FIREABLE:
+        return f"stuck:status_{standing['status']}"
     lw = standing.get('lastWake')
     if (last_fire and lw and lw['at'] >= last_fire['at'] and lw['status'] == 'skipped'
             and int(lw['at'] // 86400) == int(now // 86400)):
@@ -348,9 +379,8 @@ def decide_fire(standing, pending_count, last_fire, now):
     if (last_fire and last_fire.get('noRun', 0) >= NO_RUN_MAX
             and not (standing.get('lastRunAt') and standing['lastRunAt'] >= last_fire['at'])):
         return 'stuck:no_run_after_fire'
-    if standing['status'] in ('done', 'blocked', 'todo', 'in_progress'):
-        if not last_fire or now - last_fire['at'] >= FIRE_MIN_INTERVAL_SEC[standing['route']]:
-            return 'fire'
+    if not last_fire or now - last_fire['at'] >= FIRE_MIN_INTERVAL_SEC[standing['route']]:
+        return 'fire'
     return 'wait'
 
 
@@ -368,40 +398,53 @@ def update_fire_tracking(fire, standing, now):
 
 # ---------------------------------------------------------------- unattended / status
 def build_unattended(state, mode, now, config_revs, cfg, config_problem):
+    """Deriva `unattended`. Mantiene state['since'] (cuándo empezó cada problema) para que `sinceAt` sea real."""
     out = []
     si = cfg.get('standingIssues') or {}
+    since = state.setdefault('since', {})
+    active = {}
+
+    def mark(name):
+        active[name] = since.setdefault(name, now)
+        return iso(active[name])
+
     if config_revs > 0:
-        out.append(dict(identifier='config', kind='config', reason='config_changed_by_agent', sinceAt=iso(now),
+        out.append(dict(identifier='config', kind='config', reason='config_changed_by_agent', sinceAt=mark('config_changed'),
                         note=f'{config_revs} revisiones de configuración creadas por un agente en 24 h'))
     if config_problem:
         ident = (si.get('unblock') or {}).get('identifier') or 'config'
-        out.append(dict(identifier=ident, kind='config', reason='ceo_stuck', sinceAt=iso(now), note=config_problem))
-    if mode == 'observe':
-        return out
-    for key, e in (state.get('signals') or {}).items():
-        if e['looped']:
-            out.append(dict(identifier=e['identifier'], kind=e['kind'], reason='loop', sinceAt=iso(e['firstSeen']),
-                            note='mismo problema reaparece tras acciones del CEO'))
-        elif e['dispatchedAt'] and e['ack'] is None and now - e['dispatchedAt'] > CEO_TIMEOUT_MIN[e['route']] * 60:
-            out.append(dict(identifier=e['identifier'], kind=e['kind'], reason='ceo_timeout',
-                            sinceAt=iso(e['dispatchedAt']), note=f"el CEO no atendió la señal en {CEO_TIMEOUT_MIN[e['route']]} min"))
-    for route, motivo in (state.get('stuck') or {}).items():
-        out.append(dict(identifier=(si.get(route) or {}).get('identifier') or route, kind=route, reason='ceo_stuck',
-                        sinceAt=iso(now), note=motivo))
-    for route, n in (state.get('fireFailures') or {}).items():
-        if n >= 3:
-            out.append(dict(identifier=(si.get(route) or {}).get('identifier') or route, kind=route,
-                            reason='fire_failed', sinceAt=iso(now), note=f'{n} fallos HTTP seguidos al despertar al CEO'))
-    if state.get('tokenExpiredMtime') is not None:
-        out.append(dict(identifier='token', kind='token', reason='board_token_expired', sinceAt=iso(now),
-                        note='token de board caducado: `paperclipai auth login`'))
+        out.append(dict(identifier=ident, kind='config', reason='ceo_stuck', sinceAt=mark(f'cfg:{config_problem}'),
+                        note=config_problem))
+    if mode != 'observe':
+        for key, e in (state.get('signals') or {}).items():
+            fd = e.get('firstDispatchedAt')
+            if e['looped']:
+                out.append(dict(identifier=e['identifier'], kind=e['kind'], reason='loop', sinceAt=iso(e['firstSeen']),
+                                note='mismo problema reaparece tras acciones del CEO'))
+            elif (e['ack'] is None and fd and (e.get('dispatchCount', 0) >= DISPATCH_MAX
+                                                or now - fd > CEO_TIMEOUT_MIN[e['route']] * 60)):
+                out.append(dict(identifier=e['identifier'], kind=e['kind'], reason='ceo_timeout', sinceAt=iso(fd),
+                                note=f"el CEO no atendió la señal tras {e.get('dispatchCount', 0)} avisos"))
+        for route, motivo in (state.get('stuck') or {}).items():
+            out.append(dict(identifier=(si.get(route) or {}).get('identifier') or route, kind=route, reason='ceo_stuck',
+                            sinceAt=mark(f'stuck:{route}:{motivo}'), note=motivo))
+        for route, n in (state.get('fireFailures') or {}).items():
+            if n >= 3:
+                out.append(dict(identifier=(si.get(route) or {}).get('identifier') or route, kind=route,
+                                reason='fire_failed', sinceAt=mark(f'fire_failed:{route}'),
+                                note=f'{n} fallos HTTP seguidos al despertar al CEO'))
+        if state.get('tokenExpiredMtime') is not None:
+            out.append(dict(identifier='token', kind='token', reason='board_token_expired', sinceAt=mark('token'),
+                            note='token de board caducado: `paperclipai auth login`'))
+    for k in [k for k in since if k not in active]:
+        del since[k]
     return out
 
 
 # ---------------------------------------------------------------- estado en disco
 def empty_state():
     return dict(signals={}, track=dict(idle={}, blockedSeen={}, free={}), fire={}, stuck={}, fireFailures={},
-                tokenExpiredMtime=None, mode=None, lastTickAt=None)
+                tokenExpiredMtime=None, mode=None, lastTickAt=None, tombstones={}, since={})
 
 
 def load_state():
@@ -498,14 +541,15 @@ def api(cfg, method, path, body=None):
     return http_request(method, cfg['apiBase'] + path, token, body)
 
 
-def fire_route(cfg, route, standing, pend):
-    """Despierta al CEO por la ruta. Devuelve (ok, código del primer fallo)."""
+def fire_route(cfg, route, standing, pend, total=None):
+    """Despierta al CEO por la ruta. `pend` = señales que el CEO verá. Devuelve (ok, código del primer fallo)."""
     code, _ = api(cfg, 'POST', f"/api/agents/{cfg['ceoAgentId']}/runtime-state/reset-session",
                   {'taskKey': standing['identifier']})
     if not 200 <= code < 300:
         return False, code
     idents = ', '.join(e['identifier'] for _, e in pend)
-    body = {'body': f'Señales pendientes ({route}): {len(pend)} — {idents}. Ejecuta el playbook.'}
+    extra = f' (+{total - len(pend)} más)' if total and total > len(pend) else ''
+    body = {'body': f'Señales pendientes ({route}): {len(pend)} — {idents}{extra}. Ejecuta el playbook.'}
     code, _ = api(cfg, 'POST', f"/api/issues/{standing['id']}/comments", body)
     return (200 <= code < 300), code
 
@@ -545,32 +589,35 @@ def run_pass(once=False):
             if d.startswith('stuck:'):
                 stuck[route] = d[6:]
             elif d == 'fire' and state.get('tokenExpiredMtime') is None:
-                actions.append((route, standing, pend))
+                actions.append((route, standing, pend[:PENDING_LIMIT[route]], len(pend)))
         state['stuck'] = stuck
-        save_state(state)
         unattended = build_unattended(state, mode, now, snap['configRevs'], cfg, problem)
+        save_state(state)
         status = write_status(state, mode, unattended, now)
     if once:
         return status
-    results = [(route, standing, [k for k, _ in pend], fire_route(cfg, route, standing, pend))
-               for route, standing, pend in actions]
+    results = [(route, [k for k, _ in pend], fire_route(cfg, route, standing, pend, total))
+               for route, standing, pend, total in actions]
     if results:
         with locked():
             state = load_state()
-            for route, standing, keys, (ok, code) in results:
+            for route, keys, (ok, code) in results:
                 if ok:
                     state['fireFailures'][route] = 0
                     state['fire'][route] = dict(at=now, noRun=(state['fire'].get(route) or {}).get('noRun', 0), counted=False)
                     for k in keys:
-                        if k in state['signals']:
-                            state['signals'][k]['dispatchedAt'] = now
+                        sig = state['signals'].get(k)
+                        if sig:
+                            if not sig.get('firstDispatchedAt'):
+                                sig['firstDispatchedAt'] = now
+                            sig['dispatchCount'] = sig.get('dispatchCount', 0) + 1
                 elif code == 401:
                     state['tokenExpiredMtime'] = auth_mtime() or 0
                 else:
                     state['fireFailures'][route] = state['fireFailures'].get(route, 0) + 1
                     log(f'fallo al despertar al CEO ({route}): HTTP {code}')
-            save_state(state)
             unattended = build_unattended(state, mode, now, snap['configRevs'], cfg, problem)
+            save_state(state)
             status = write_status(state, mode, unattended, now)
     return status
 
@@ -600,13 +647,16 @@ def last_verdict(acks, issue_id):
 
 
 def stale_decisions(rows, state):
-    """rows: [(id, identifier, issueId, heads)] de decisiones abiertas ceo.merge_ready."""
+    """rows: [(id, identifier, issueId, heads, issueStatus)] de decisiones abiertas ceo.merge_ready.
+    Las tareas ya `done` se dejan: caducan solas (target_completed) y cuentan como acuerdo."""
     cur = {}
     for k, e in (state.get('signals') or {}).items():
         if e['kind'] == 'merge':
             cur.setdefault(e['issueId'], set()).update(e['detail']['heads'])
     res = []
-    for did, ident, iid, heads in rows:
+    for did, ident, iid, heads, istatus in rows:
+        if istatus == 'done':
+            continue
         have = {h for h in (heads or '').split(',') if h}
         if iid not in cur or cur[iid] != have:
             res.append(dict(id=did, identifier=ident))
@@ -631,7 +681,8 @@ def cmd_pending(args):
                          detail=dict(e['detail'], previousVerdict=last_verdict(acks, e['issueId']))))
     res = dict(mode=st.get('mode'), route=route, remaining=max(0, len(pend) - limit), signals=sigs)
     if route == 'merge':
-        rows = q(f"""select d.id::text, coalesce(i.identifier,''), coalesce(d.metadata->>'issueId',''), coalesce(d.metadata->>'heads','')
+        rows = q(f"""select d.id::text, coalesce(i.identifier,''), coalesce(d.metadata->>'issueId',''), coalesce(d.metadata->>'heads',''),
+                            coalesce(i.status,'')
                      from decisions d left join issues i on i.id::text = d.metadata->>'issueId'
                      where d.company_id='{cfg['companyId']}' and d.status='open'
                        and d.origin_agent_id='{cfg['ceoAgentId']}' and d.rule_key='ceo.merge_ready'""")
@@ -648,10 +699,13 @@ def cmd_ack(args):
     with locked():
         st = load_state()
         e = (st.get('signals') or {}).get(args.key)
+        tomb = None if e else (st.get('tombstones') or {}).get(args.key)
+        if tomb and tomb['until'] <= now:
+            tomb = None
         parts = args.key.split(':')
         line = dict(type='ack', at=now, mode=st.get('mode'), key=args.key,
-                    issueId=(e['issueId'] if e else (parts[1] if len(parts) > 2 else None)),
-                    kind=(e['kind'] if e else parts[0]), outcome=args.outcome, cause=args.cause)
+                    issueId=(e['issueId'] if e else tomb['issueId'] if tomb else (parts[1] if len(parts) > 2 else None)),
+                    kind=(e['kind'] if e else tomb['kind'] if tomb else parts[0]), outcome=args.outcome, cause=args.cause)
         for name, val in (('verdict', args.verdict), ('head', args.head), ('decisionId', args.decision_id),
                           ('note', args.note)):
             if val:
@@ -659,16 +713,17 @@ def cmd_ack(args):
         recheck = now + args.recheck_min * 60 if args.recheck_min else None
         if recheck:
             line['recheckAt'] = recheck
-        if e is None:
+        if e is None and tomb is None:
             line['stale'] = True
             append_ack(line)
             out({'ok': False, 'error': 'clave no vigente', 'key': args.key})
             return 2
         append_ack(line)
-        e['ack'] = dict(at=now, outcome=args.outcome, cause=args.cause, mode=st.get('mode'),
-                        **({'recheckAt': recheck} if recheck else {}))
-        save_state(st)
-    out({'ok': True, 'key': args.key})
+        if e is not None:
+            e['ack'] = dict(at=now, outcome=args.outcome, cause=args.cause, mode=st.get('mode'),
+                            **({'recheckAt': recheck} if recheck else {}))
+            save_state(st)
+    out({'ok': True, 'key': args.key, **({'note': 'señal ya cerrada por el detector; ack registrado'} if e is None else {})})
     return 0
 
 
@@ -688,6 +743,49 @@ def fail_return(msg, code=4):
     return code
 
 
+SECRET_RE = re.compile(r'(?i)bearer\s|ghp_[A-Za-z0-9]|github_pat_|\bsk-[A-Za-z0-9]')
+
+
+def body_root():
+    return os.path.realpath(os.path.expanduser('~/.cache/ceo-triage'))
+
+
+def read_return_body(path, cfg):
+    """Devuelve (cuerpo, None) o (None, motivo). Solo ficheros bajo ~/.cache/ceo-triage/, sin credenciales."""
+    real = os.path.realpath(path)
+    if not real.startswith(body_root() + os.sep):
+        return None, 'el --body-file debe estar bajo ~/.cache/ceo-triage/'
+    try:
+        with open(real) as f:
+            body = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        return None, f'no se puede leer --body-file: {e}'
+    if not 1 <= len(body) <= 20000:
+        return None, 'el cuerpo debe tener entre 1 y 20000 caracteres'
+    try:
+        tok = board_token(cfg)
+    except (OSError, KeyError, ValueError):
+        tok = None
+    if tok and tok in body:
+        return None, 'el cuerpo contiene el token de board'
+    if SECRET_RE.search(body):
+        return None, 'el cuerpo contiene algo con forma de credencial'
+    return body, None
+
+
+def heads_sql(alias):
+    return f"""coalesce((select string_agg(h->>'headSha', ',' order by h->>'headSha')
+                         from jsonb_array_elements(case when jsonb_typeof({alias}.execution_state->'qaEvidence'->'handoffs')='array'
+                              then {alias}.execution_state->'qaEvidence'->'handoffs' else '[]'::jsonb end) h
+                         where h->>'headSha' is not null),
+                        {alias}.execution_state->'qaEvidence'->'handoff'->>'headSha', '')"""
+
+
+def return_state(co, iid):
+    rows = q(f"select status, coalesce(assignee_agent_id::text,'') from issues where company_id='{co}' and id='{iid}'")
+    return rows[0] if rows else None
+
+
 def cmd_return(args):
     cfg = load_config()
     co = cfg['companyId']
@@ -697,20 +795,14 @@ def cmd_return(args):
         return fail_return('--head debe ser un sha de 40 caracteres')
     if not re.match(r'^[A-Z]+-\d+$', args.identifier):
         return fail_return('identificador inválido')
-    try:
-        with open(args.body_file) as f:
-            body = f.read()
-    except OSError as e:
-        return fail_return(f'no se puede leer --body-file: {e}')
-    if not 1 <= len(body) <= 20000:
-        return fail_return('el cuerpo debe tener entre 1 y 20000 caracteres')
+    body, err = read_return_body(args.body_file, cfg)
+    if err:
+        return fail_return(err)
     rows = q(f"""select i.id::text, i.project_id::text, i.status, coalesce(i.execution_state->>'currentStageType',''),
                         coalesce(i.execution_state->>'qaVerdict',''),
                         coalesce(i.execution_state->'currentParticipant'->>'userId',''),
                         coalesce(i.execution_state->'returnAssignee'->>'agentId',''),
-                        coalesce((select string_agg(h->>'headSha', ',') from jsonb_array_elements(
-                            case when jsonb_typeof(i.execution_state->'qaEvidence'->'handoffs')='array'
-                                 then i.execution_state->'qaEvidence'->'handoffs' else '[]'::jsonb end) h), '')
+                        {heads_sql('i')}
                  from issues i where i.company_id='{co}' and i.identifier='{args.identifier}'""")
     if not rows:
         return fail_return('tarea no encontrada')
@@ -738,26 +830,40 @@ def cmd_return(args):
     payload = {'status': 'todo', 'assigneeUserId': None, 'assigneeAgentId': ret, 'executionPolicy': None,
                'comment': '**Triaje de merge (CEO): NO LISTA**\n\n' + body}
     code, resp = api(cfg, 'PATCH', f'/api/issues/{iid}', payload)
-    if not 200 <= code < 300:
+    applied = 200 <= code < 300
+    if not applied and code == 0:  # timeout/red: el servidor pudo aplicarlo igualmente
+        try:
+            cur = return_state(co, iid)
+            applied = bool(cur) and cur[0] in ('todo', 'in_progress') and cur[1] == ret
+        except Exception:
+            applied = False
+    if not applied:
         out({'ok': False, 'httpStatus': code,
              'error': 'token de board caducado' if code == 401 else (resp if isinstance(resp, (dict, str)) else None)})
         return 5
     with locked():
         append_ack(dict(type='return', at=now, mode=cfg.get('mode'), issueId=iid, identifier=args.identifier, head=args.head,
                         assigneeAgentId=ret))
-    time.sleep(20)
-    row = q(f"select status, coalesce(assignee_agent_id::text,'') from issues where company_id='{co}' and id='{iid}'")[0]
-    busy = q(f"""select 1 from heartbeat_runs where company_id='{co}' and status in {ACTIVE_RUN} and (issue_id='{iid}' or context_snapshot->>'issueId'='{iid}')
-                 union select 1 from agent_wakeup_requests where company_id='{co}' and status in {PENDING_WAKE} and payload->>'issueId'='{iid}'""")
-    ok = row[0] in ('todo', 'in_progress') and row[1] == ret
-    out({'ok': ok, 'status': row[0], 'runQueued': bool(busy)})
-    return 0 if ok else 5
+    time.sleep(RETURN_VERIFY_SEC)
+    try:
+        cur = return_state(co, iid)
+        busy = q(f"""select 1 from heartbeat_runs where company_id='{co}' and status in {ACTIVE_RUN} and (issue_id='{iid}' or context_snapshot->>'issueId'='{iid}')
+                     union select 1 from agent_wakeup_requests where company_id='{co}' and status in {PENDING_WAKE} and payload->>'issueId'='{iid}'""")
+    except Exception:
+        cur, busy = None, []
+    ok = bool(cur) and cur[0] in ('todo', 'in_progress') and cur[1] == ret
+    # escrito pero verificación dudosa: código 6 (el CEO NO debe comentar ni escalar)
+    out({'ok': True, 'written': True, 'verified': ok, 'status': cur[0] if cur else None, 'runQueued': bool(busy)})
+    return 0 if ok else 6
 
 
 def classify_decisions(rows):
-    """rows: [(rule_key, status, chosen, expiredReason, dismissed, ts)] -> [(ts, True|False)] acuerdo/desacuerdo."""
+    """rows: (rule_key, status, chosen, expiredReason, dismissed, ts[, metaHeads, issueStatus, issueHeads])
+    -> [(ts, True|False)] acuerdo/desacuerdo, más reciente primero."""
     res = []
-    for rule, status, chosen, expired, dismissed, ts in rows:
+    for row in rows:
+        rule, status, chosen, expired, dismissed, ts = row[:6]
+        mh, ist, ih = (tuple(row[6:9]) + ('', '', ''))[:3]
         if dismissed == 'true':
             continue
         if rule == 'ceo.merge_ready':
@@ -766,7 +872,10 @@ def classify_decisions(rows):
             elif chosen == 'hold':
                 res.append((ts, False))
         elif rule == 'ceo.merge_not_ready':
-            if chosen == 'ok':
+            same = bool({h for h in mh.split(',') if h} & {h for h in ih.split(',') if h})
+            if ist == 'done' and same:  # el propietario mergeó lo que el CEO dio por no lista
+                res.append((ts, False))
+            elif chosen == 'ok':
                 res.append((ts, True))
             elif chosen == 'disagree':
                 res.append((ts, False))
@@ -779,14 +888,16 @@ def cmd_report(args):
     now = time.time()
     since = now - args.days * 86400
     causes = {}
-    for a in read_acks():
-        if a.get('type') == 'ack' and a.get('at', 0) >= since and not a.get('stale'):
+    for a in read_acks():  # las líneas `stale` también cuentan: son acciones reales reconocidas tarde
+        if a.get('type') == 'ack' and a.get('at', 0) >= since:
             causes[a['cause']] = causes.get(a['cause'], 0) + 1
-    rows = q(f"""select rule_key, status, coalesce(chosen_option_id,''), coalesce(metadata->>'expiredReason',''),
-                        coalesce(metadata->>'dismissed',''), extract(epoch from coalesce(decided_at, updated_at))::bigint
-                 from decisions where company_id='{cfg['companyId']}' and origin_agent_id='{cfg['ceoAgentId']}'
-                   and rule_key in ('ceo.merge_ready','ceo.merge_not_ready')""")
-    cls = classify_decisions([(r[0], r[1], r[2], r[3], r[4], int(r[5])) for r in rows])
+    rows = q(f"""select d.rule_key, d.status, coalesce(d.chosen_option_id,''), coalesce(d.metadata->>'expiredReason',''),
+                        coalesce(d.metadata->>'dismissed',''), extract(epoch from coalesce(d.decided_at, d.updated_at))::bigint,
+                        coalesce(d.metadata->>'heads',''), coalesce(i.status,''), coalesce({heads_sql('i')}, '')
+                 from decisions d left join issues i on i.id::text = d.metadata->>'issueId'
+                 where d.company_id='{cfg['companyId']}' and d.origin_agent_id='{cfg['ceoAgentId']}'
+                   and d.rule_key in ('ceo.merge_ready','ceo.merge_not_ready')""")
+    cls = classify_decisions([(r[0], r[1], r[2], r[3], r[4], int(r[5]), r[6], r[7], r[8]) for r in rows])
     window = [c for c in cls if c[0] >= since]
     last20 = cls[:20]
     agree20 = sum(1 for _, ok in last20 if ok)

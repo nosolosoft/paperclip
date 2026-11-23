@@ -1,0 +1,16 @@
+{
+  "mode": "observe",
+  "apiBase": "http://127.0.0.1:3100",
+  "companyId": "22889fc5-fcd0-4953-9c70-0a489d756b85",
+  "ownerUserId": "M5aAENtq5j1dgeOk0dSHI5RkUrzpiEJ9",
+  "ceoAgentId": "10ff7c61-0fab-460f-adef-9fb3a2b58ab0",
+  "projects": {
+    "c3df15c9-cbed-49d8-be65-cb86c10ad589": "Opptests",
+    "2f89e115-d258-4529-ad40-391a01d5bc33": "PathTimes"
+  },
+  "standingIssues": {
+    "unblock": {"id": "", "identifier": ""},
+    "merge": {"id": "", "identifier": ""}
+  },
+  "exclude": ["NSS-866", "NSS-748", "NSS-749", "NSS-750", "NSS-751", "NSS-752"]
+}

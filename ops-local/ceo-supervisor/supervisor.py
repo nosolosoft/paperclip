@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""Detector y CLI del supervisor CEO de Paperclip.
+
+Solo biblioteca estándar. El detector (`run`) NO usa modelo y solo LEE la BD; despierta al CEO
+comentando en una de dos tareas permanentes (rutas `unblock` y `merge`). El CEO consulta sus señales con
+`pending`, las registra con `ack`, y para devolver una PR al Engineer usa `return`.
+
+Rutas por defecto (sobrescribibles con CEO_SUPERVISOR_CONFIG y CEO_SUPERVISOR_STATE_DIR):
+  config: ~/.config/paperclip-ceo-supervisor/config.json
+  estado: ~/.local/state/paperclip-ceo-supervisor/{state.json,status.json,acks.jsonl,lock}
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+# ---------------------------------------------------------------- constantes
+POLL_SEC = 120
+STALL_MIN = {'todo': 20, 'in_progress': 20, 'in_review': 30}
+FREE_MIN = 10
+LONG_RUN_MIN = 190
+MERGE_SETTLE_MIN = 10
+FIRE_MIN_INTERVAL_SEC = {'unblock': 300, 'merge': 600}
+CEO_TIMEOUT_MIN = {'unblock': 45, 'merge': 120}
+LOOP_MAX = 2
+PENDING_LIMIT = {'unblock': 6, 'merge': 4}
+STATE_STALE_MIN = 10
+NO_RUN_WAIT_SEC = 300
+NO_RUN_MAX = 2
+RETURN_MAX_24H = 6
+
+ROUTES = ('unblock', 'merge')
+MODES = ('observe', 'shadow', 'act')
+CLOSED = ('done', 'cancelled')
+ACTIVE_RUN = "('queued','running','scheduled_retry')"
+PENDING_WAKE = "('queued','claimed','deferred_issue_execution')"
+OUTCOMES = ('acted', 'commented', 'escalated', 'noop')
+VERDICTS = ('LISTA', 'NO_LISTA', 'NO_REVISADA')
+CAUSES = (
+    'edit_tool_internal_error', 'wrong_worktree', 'decision_already_made', 'run_timeout_waiting', 'lock_wait',
+    'inherited_workspace_deleted', 'dead_run_no_disposition', 'handoff_409_422', 'review_round_cap',
+    'qa_wake_skipped', 'research_doc_empty', 'long_run_hung', 'owner_decision_needed', 'merge_ready',
+    'merge_defect', 'merge_conflict', 'merge_ci_red', 'merge_not_reviewed', 'verdict_unchanged', 'other',
+)
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+NIL_UUID = '00000000-0000-0000-0000-000000000000'
+SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+FS = '\x1f'
+
+
+def config_path():
+    return os.environ.get('CEO_SUPERVISOR_CONFIG') or os.path.expanduser('~/.config/paperclip-ceo-supervisor/config.json')
+
+
+def state_dir():
+    return os.environ.get('CEO_SUPERVISOR_STATE_DIR') or os.path.expanduser('~/.local/state/paperclip-ceo-supervisor')
+
+
+def auth_path():
+    return os.environ.get('CEO_SUPERVISOR_AUTH') or os.path.expanduser('~/.paperclip/auth.json')
+
+
+def sp(name):
+    return os.path.join(state_dir(), name)
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def log(msg):
+    print(f'# {msg}', file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- BD
+def q(sql):
+    env = dict(os.environ, PGPASSWORD='paperclip')
+    out = subprocess.run(['psql', '-h', '127.0.0.1', '-p', '54329', '-U', 'paperclip', '-d', 'paperclip',
+                          '-AtF', FS, '-c', sql], capture_output=True, text=True, env=env, timeout=60)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip())
+    return [line.split(FS) for line in out.stdout.splitlines() if line]
+
+
+def sql_ids(ids):
+    ids = [i for i in ids if i and UUID_RE.match(i)]
+    return "'" + "','".join(ids or [NIL_UUID]) + "'"
+
+
+# ---------------------------------------------------------------- config
+def load_config():
+    with open(config_path()) as f:
+        cfg = json.load(f)
+    for k in ('companyId', 'ceoAgentId'):
+        if not UUID_RE.match(str(cfg.get(k, ''))):
+            raise ValueError(f'config.{k} no es un uuid')
+    for pid in (cfg.get('projects') or {}):
+        if not UUID_RE.match(pid):
+            raise ValueError(f'config.projects: {pid!r} no es un uuid')
+    cfg.setdefault('apiBase', 'http://127.0.0.1:3100')
+    cfg.setdefault('exclude', [])
+    cfg.setdefault('standingIssues', {})
+    cfg.setdefault('projects', {})
+    return cfg
+
+
+def effective_mode(cfg, standing):
+    """Devuelve (modo efectivo, motivo de degradación a observe o None)."""
+    mode = cfg.get('mode')
+    if mode not in MODES:
+        return 'observe', f'modo de config inválido: {mode!r}'
+    if mode == 'observe':
+        return 'observe', None
+    for r in ROUTES:
+        sid = ((cfg.get('standingIssues') or {}).get(r) or {}).get('id')
+        if not sid:
+            return 'observe', f'standingIssues.{r} vacío'
+        s = (standing or {}).get(r)
+        if not s or s.get('status') is None:
+            return 'observe', f'tarea permanente {r} ({sid}) no existe en la BD'
+    return mode, None
+
+
+# ---------------------------------------------------------------- instantánea
+def snapshot(cfg):
+    co = cfg['companyId']
+    ceo = cfg['ceoAgentId']
+    projects = list((cfg.get('projects') or {}).keys())
+    issues = {}
+    for r in q(f"""
+        select i.identifier, i.id::text, i.project_id::text, i.status, coalesce(i.assignee_agent_id::text,''),
+               coalesce(i.assignee_user_id,''), replace(left(i.title,90), E'\\n',' '),
+               coalesce(i.execution_state->>'currentStageType',''), coalesce(i.execution_state->>'qaVerdict',''),
+               coalesce(i.execution_state->'returnAssignee'->>'agentId',''),
+               coalesce((select string_agg(h->>'headSha', ',' order by h->>'headSha')
+                         from jsonb_array_elements(case when jsonb_typeof(i.execution_state->'qaEvidence'->'handoffs')='array'
+                              then i.execution_state->'qaEvidence'->'handoffs' else '[]'::jsonb end) h
+                         where h->>'headSha' is not null),
+                        i.execution_state->'qaEvidence'->'handoff'->>'headSha', ''),
+               coalesce((select string_agg(h->>'url', ',' order by h->>'headSha')
+                         from jsonb_array_elements(case when jsonb_typeof(i.execution_state->'qaEvidence'->'handoffs')='array'
+                              then i.execution_state->'qaEvidence'->'handoffs' else '[]'::jsonb end) h
+                         where h->>'url' is not null),
+                        i.execution_state->'qaEvidence'->'handoff'->>'url', '')
+        from issues i
+        where i.company_id='{co}' and i.project_id in ({sql_ids(projects)})
+          and i.status in ('todo','in_progress','in_review','blocked') and i.hidden_at is null"""):
+        ident, iid, pid, status, agent, user, title, stage, verdict, ret, heads, urls = r
+        issues[iid] = dict(identifier=ident, id=iid, project=pid, status=status, agent=agent, user=user, title=title,
+                           stage=stage, verdict=verdict, returnAgent=ret,
+                           heads=[h for h in heads.split(',') if h], urls=[u for u in urls.split(',') if u])
+    standing_cfg = {r: (cfg.get('standingIssues') or {}).get(r) or {} for r in ROUTES}
+    standing_ids = [v.get('id') for v in standing_cfg.values() if v.get('id')]
+    ids = sql_ids(list(issues) + standing_ids)
+
+    busy = {r[0] for r in q(f"""
+        select issue_id::text from heartbeat_runs where company_id='{co}' and status in {ACTIVE_RUN} and issue_id in ({ids})
+        union select context_snapshot->>'issueId' from heartbeat_runs where company_id='{co}' and status in {ACTIVE_RUN}
+        union select payload->>'issueId' from agent_wakeup_requests where company_id='{co}' and status in {PENDING_WAKE}
+        union select id::text from issues where company_id='{co}' and id in ({ids})
+          and execution_state->'monitor'->>'status' = 'scheduled'
+          and (execution_state->'monitor'->>'nextCheckAt')::timestamptz > now() - interval '15 minutes'""") if r[0]}
+
+    blockers = {}
+    for blocked, ident, bstatus in q(f"""
+        select j.id::text, i.identifier, i.status from issue_relations r
+        join issues i on i.id=r.issue_id join issues j on j.id=r.related_issue_id
+        where r.company_id='{co}' and r.type='blocks' and j.id in ({ids})"""):
+        blockers.setdefault(blocked, []).append((ident, bstatus))
+
+    interactions = [dict(id=r[0], issueId=r[1], kind=r[2], policy=r[3], addressee=(r[4] == 't')) for r in q(f"""
+        select id::text, issue_id::text, kind, coalesce(effective_resolver_policy,''), (addressee_user_id is not null)
+        from issue_thread_interactions where company_id='{co}' and status='pending' and issue_id in ({ids})""")]
+
+    long_runs = [dict(id=r[0], issueId=r[1]) for r in q(f"""
+        select id::text, coalesce(issue_id::text, context_snapshot->>'issueId', '') from heartbeat_runs
+        where company_id='{co}' and status='running' and started_at < now() - interval '{LONG_RUN_MIN} minutes'""")]
+
+    merge_epoch = {r[0]: int(r[1]) for r in q(f"""
+        select i.project_id::text, max(extract(epoch from a.created_at))::bigint
+        from activity_log a join issues i on i.id::text = a.entity_id
+        where a.company_id='{co}' and a.action='issue.qa_merge_gate_completed' and a.created_at > now() - interval '14 days'
+        group by 1""") if r[1]}
+
+    standing = {}
+    for route, sc in standing_cfg.items():
+        sid = sc.get('id')
+        if not sid or not UUID_RE.match(sid):
+            standing[route] = None
+            continue
+        rows = q(f"select status from issues where company_id='{co}' and id='{sid}'")
+        status = rows[0][0] if rows else None
+        wake = q(f"""select status, coalesce(reason,''), extract(epoch from created_at)::bigint
+                     from agent_wakeup_requests where company_id='{co}' and agent_id='{ceo}' and payload->>'issueId'='{sid}'
+                     order by created_at desc limit 1""")
+        run = q(f"""select max(extract(epoch from created_at))::bigint from heartbeat_runs
+                    where company_id='{co}' and agent_id='{ceo}' and (issue_id::text='{sid}' or context_snapshot->>'issueId'='{sid}')""")
+        standing[route] = dict(route=route, id=sid, identifier=sc.get('identifier', ''), status=status, live=sid in busy,
+                               lastWake=(dict(status=wake[0][0], reason=wake[0][1], at=int(wake[0][2])) if wake else None),
+                               lastRunAt=(int(run[0][0]) if run and run[0][0] else None))
+
+    cfg_revs = int(q(f"""select count(*) from agent_config_revisions where company_id='{co}'
+                         and created_by_agent_id is not null and created_at > now() - interval '24 hours'""")[0][0])
+    return dict(issues=issues, busy=busy, blockers=blockers, interactions=interactions, longRuns=long_runs,
+                mergeEpoch=merge_epoch, standing=standing, configRevs=cfg_revs)
+
+
+# ---------------------------------------------------------------- señales (puro)
+def _open_blockers(snap, iid):
+    return [b for b in snap['blockers'].get(iid, []) if b[1] not in CLOSED]
+
+
+def _cand(cfg, i, kind, route, key, detail_extra=None, **timing):
+    detail = dict(heads=i['heads'], prUrls=i['urls'], returnAssigneeAgentId=i['returnAgent'] or None, mergeEpoch=None,
+                  openBlockers=[], interactionId=None, runId=None)
+    detail.update(detail_extra or {})
+    return dict(key=key, kind=kind, route=route, issueId=i['id'], identifier=i['identifier'],
+                project=(cfg.get('projects') or {}).get(i['project'], i['project']), status=i['status'], title=i['title'],
+                assigneeAgentId=i['agent'] or None, detail=detail, **timing)
+
+
+def compute_signals(snap, state, now, cfg):
+    """Calcula las claves vigentes. Muta solo state['track'] (idle/blockedSeen/free). Sin E/S."""
+    exclude = set(cfg.get('exclude') or [])
+    track = state.setdefault('track', {})
+    idle = track.setdefault('idle', {})
+    bseen = track.setdefault('blockedSeen', {})
+    free = track.setdefault('free', {})
+    issues = snap['issues']
+    cands = []
+    live = set()
+    for iid, i in issues.items():
+        if i['identifier'] in exclude:
+            continue
+        live.add(iid)
+        status = i['status']
+        ob = _open_blockers(snap, iid)
+        sig = f"{status}|{i['agent']}|{i['user']}"
+        # stall
+        if (i['agent'] and status in STALL_MIN and iid not in snap['busy'] and not ob
+                and not (status == 'in_review' and i['stage'] == 'approval')):
+            t = idle.get(iid)
+            if not t or t[1] != sig:
+                idle[iid] = t = [now, sig]
+            cands.append(_cand(cfg, i, 'stall', 'unblock', f"stall:{iid}:{sig}:{int(t[0])}",
+                               dueAt=t[0] + STALL_MIN[status] * 60))
+        else:
+            idle.pop(iid, None)
+        # blocked
+        if status == 'blocked':
+            bseen.setdefault(iid, now)
+            if not ob:
+                if not snap['blockers'].get(iid):
+                    free.pop(iid, None)
+                    timing = dict(dueDelay=0)
+                else:
+                    f = free.setdefault(iid, now)
+                    timing = dict(dueAt=f + FREE_MIN * 60)
+                cands.append(_cand(cfg, i, 'blocked', 'unblock', f"blocked:{iid}:{int(bseen[iid])}", **timing))
+            else:
+                free.pop(iid, None)
+        else:
+            bseen.pop(iid, None)
+            free.pop(iid, None)
+        # merge
+        if status == 'in_review' and i['stage'] == 'approval' and i['verdict'] == 'pass' and i['heads']:
+            ep = snap['mergeEpoch'].get(i['project'], 0)
+            cands.append(_cand(cfg, i, 'merge', 'merge', f"merge:{iid}:{','.join(i['heads'])}:{ep}",
+                               detail_extra=dict(mergeEpoch=ep, openBlockers=[b[0] for b in ob]),
+                               dueDelay=MERGE_SETTLE_MIN * 60))
+    for x in snap['interactions']:
+        i = issues.get(x['issueId'])
+        if i and i['identifier'] not in exclude and x['policy'] == 'anyone' and not x['addressee']:
+            cands.append(_cand(cfg, i, 'interaction', 'unblock', f"interaction:{x['id']}",
+                               detail_extra=dict(interactionId=x['id']), dueDelay=0))
+    for r in snap['longRuns']:
+        i = issues.get(r['issueId'])
+        if i and i['identifier'] not in exclude:
+            cands.append(_cand(cfg, i, 'long_run', 'unblock', f"long_run:{r['id']}",
+                               detail_extra=dict(runId=r['id']), dueDelay=0))
+    for name in ('idle', 'blockedSeen', 'free'):
+        for iid in [k for k in track[name] if k not in live]:
+            del track[name][iid]
+    return cands
+
+
+# ---------------------------------------------------------------- ciclo de vida (puro)
+def apply_lifecycle(state, cands, acks, now, mode):
+    old = state.get('signals') or {}
+    new = {}
+    for c in cands:
+        e = old.get(c['key'])
+        if e is None:
+            due = c['dueAt'] if c.get('dueAt') is not None else now + c.get('dueDelay', 0)
+            e = dict(kind=c['kind'], route=c['route'], issueId=c['issueId'], firstSeen=now, dueAt=due,
+                     dispatchedAt=None, ack=None, looped=False)
+            n = sum(1 for a in acks if a.get('type') == 'ack' and a.get('outcome') == 'acted'
+                    and a.get('issueId') == c['issueId'] and a.get('kind') == c['kind'] and a.get('at', 0) > now - 86400)
+            e['looped'] = n >= LOOP_MAX
+        for f in ('identifier', 'project', 'status', 'title', 'assigneeAgentId', 'detail'):
+            e[f] = c[f]
+        new[c['key']] = e
+    for e in new.values():
+        a = e['ack']
+        if a and a.get('recheckAt') and a['recheckAt'] <= now:
+            e['ack'] = None
+            e['dispatchedAt'] = None
+    if mode == 'act' and state.get('mode') != 'act':
+        for e in new.values():
+            a = e['ack']
+            if e['route'] == 'unblock' and a and a.get('outcome') == 'noop' and a.get('mode') != 'act':
+                e['ack'] = None
+                e['dispatchedAt'] = None
+    state['mode'] = mode
+    state['signals'] = new
+    return new
+
+
+def pending_signals(state, route, now):
+    out = [(k, e) for k, e in (state.get('signals') or {}).items()
+           if e['route'] == route and e['dueAt'] <= now and e['ack'] is None and not e['looped']]
+    out.sort(key=lambda ke: (ke[1]['firstSeen'], ke[0]))
+    return out
+
+
+# ---------------------------------------------------------------- disparo (puro)
+def decide_fire(standing, pending_count, last_fire, now):
+    """standing: {route,status,live,lastWake{status,reason,at},lastRunAt}; last_fire: {at,noRun} o None.
+    Devuelve 'fire', 'wait' o 'stuck:<motivo>'."""
+    if pending_count <= 0:
+        return 'wait'
+    if standing['status'] == 'cancelled':
+        return 'stuck:cancelled'
+    if standing['live']:
+        return 'wait'
+    lw = standing.get('lastWake')
+    if (last_fire and lw and lw['at'] >= last_fire['at'] and lw['status'] == 'skipped'
+            and int(lw['at'] // 86400) == int(now // 86400)):
+        return f"stuck:{lw['reason'] or 'wake_skipped'}"
+    if (last_fire and last_fire.get('noRun', 0) >= NO_RUN_MAX
+            and not (standing.get('lastRunAt') and standing['lastRunAt'] >= last_fire['at'])):
+        return 'stuck:no_run_after_fire'
+    if standing['status'] in ('done', 'blocked', 'todo', 'in_progress'):
+        if not last_fire or now - last_fire['at'] >= FIRE_MIN_INTERVAL_SEC[standing['route']]:
+            return 'fire'
+    return 'wait'
+
+
+def update_fire_tracking(fire, standing, now):
+    """Cuenta disparos sin run posterior (a los 5 min). Muta `fire`."""
+    if not fire:
+        return
+    if standing.get('lastRunAt') and standing['lastRunAt'] >= fire['at']:
+        fire['noRun'] = 0
+        fire['counted'] = True
+    elif now - fire['at'] >= NO_RUN_WAIT_SEC and not fire.get('counted'):
+        fire['noRun'] = fire.get('noRun', 0) + 1
+        fire['counted'] = True
+
+
+# ---------------------------------------------------------------- unattended / status
+def build_unattended(state, mode, now, config_revs, cfg, config_problem):
+    out = []
+    si = cfg.get('standingIssues') or {}
+    if config_revs > 0:
+        out.append(dict(identifier='config', kind='config', reason='config_changed_by_agent', sinceAt=iso(now),
+                        note=f'{config_revs} revisiones de configuración creadas por un agente en 24 h'))
+    if config_problem:
+        ident = (si.get('unblock') or {}).get('identifier') or 'config'
+        out.append(dict(identifier=ident, kind='config', reason='ceo_stuck', sinceAt=iso(now), note=config_problem))
+    if mode == 'observe':
+        return out
+    for key, e in (state.get('signals') or {}).items():
+        if e['looped']:
+            out.append(dict(identifier=e['identifier'], kind=e['kind'], reason='loop', sinceAt=iso(e['firstSeen']),
+                            note='mismo problema reaparece tras acciones del CEO'))
+        elif e['dispatchedAt'] and e['ack'] is None and now - e['dispatchedAt'] > CEO_TIMEOUT_MIN[e['route']] * 60:
+            out.append(dict(identifier=e['identifier'], kind=e['kind'], reason='ceo_timeout',
+                            sinceAt=iso(e['dispatchedAt']), note=f"el CEO no atendió la señal en {CEO_TIMEOUT_MIN[e['route']]} min"))
+    for route, motivo in (state.get('stuck') or {}).items():
+        out.append(dict(identifier=(si.get(route) or {}).get('identifier') or route, kind=route, reason='ceo_stuck',
+                        sinceAt=iso(now), note=motivo))
+    for route, n in (state.get('fireFailures') or {}).items():
+        if n >= 3:
+            out.append(dict(identifier=(si.get(route) or {}).get('identifier') or route, kind=route,
+                            reason='fire_failed', sinceAt=iso(now), note=f'{n} fallos HTTP seguidos al despertar al CEO'))
+    if state.get('tokenExpiredMtime') is not None:
+        out.append(dict(identifier='token', kind='token', reason='board_token_expired', sinceAt=iso(now),
+                        note='token de board caducado: `paperclipai auth login`'))
+    return out
+
+
+# ---------------------------------------------------------------- estado en disco
+def empty_state():
+    return dict(signals={}, track=dict(idle={}, blockedSeen={}, free={}), fire={}, stuck={}, fireFailures={},
+                tokenExpiredMtime=None, mode=None, lastTickAt=None)
+
+
+def load_state():
+    st = empty_state()
+    try:
+        with open(sp('state.json')) as f:
+            st.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    return st
+
+
+def atomic_write(path, obj):
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def save_state(state):
+    atomic_write(sp('state.json'), state)
+
+
+def read_acks():
+    out = []
+    try:
+        with open(sp('acks.jsonl')) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def append_ack(line):
+    with open(sp('acks.jsonl'), 'a') as f:
+        f.write(json.dumps(line, ensure_ascii=False) + '\n')
+
+
+@contextmanager
+def locked():
+    os.makedirs(state_dir(), exist_ok=True)
+    with open(sp('lock'), 'a') as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------- HTTP
+def board_token(cfg):
+    with open(auth_path()) as f:
+        return json.load(f)['credentials'][cfg['apiBase']]['token']
+
+
+def auth_mtime():
+    try:
+        return os.stat(auth_path()).st_mtime
+    except OSError:
+        return None
+
+
+def http_request(method, url, token, body=None, timeout=30):
+    """Único punto de E/S HTTP (los tests lo sustituyen). Devuelve (código, json|texto). Código 0: error de red."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode('utf-8', 'replace')
+            code = resp.status
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode('utf-8', 'replace')
+        code = e.code
+    except (urllib.error.URLError, OSError) as e:
+        return 0, {'error': str(e)}
+    try:
+        return code, json.loads(raw) if raw else None
+    except ValueError:
+        return code, raw
+
+
+def api(cfg, method, path, body=None):
+    try:
+        token = board_token(cfg)
+    except (OSError, KeyError, ValueError) as e:
+        return 0, {'error': f'sin token de board: {e.__class__.__name__}'}
+    return http_request(method, cfg['apiBase'] + path, token, body)
+
+
+def fire_route(cfg, route, standing, pend):
+    """Despierta al CEO por la ruta. Devuelve (ok, código del primer fallo)."""
+    code, _ = api(cfg, 'POST', f"/api/agents/{cfg['ceoAgentId']}/runtime-state/reset-session",
+                  {'taskKey': standing['identifier']})
+    if not 200 <= code < 300:
+        return False, code
+    idents = ', '.join(e['identifier'] for _, e in pend)
+    body = {'body': f'Señales pendientes ({route}): {len(pend)} — {idents}. Ejecuta el playbook.'}
+    code, _ = api(cfg, 'POST', f"/api/issues/{standing['id']}/comments", body)
+    return (200 <= code < 300), code
+
+
+# ---------------------------------------------------------------- pasada
+def write_status(state, mode, unattended, now):
+    pend = {r: len(pending_signals(state, r, now)) for r in ROUTES}
+    status = dict(lastTickAt=iso(state['lastTickAt']), mode=mode, pending=pend, unattended=unattended)
+    atomic_write(sp('status.json'), status)
+    return status
+
+
+def run_pass(once=False):
+    cfg = load_config()
+    snap = snapshot(cfg)
+    now = time.time()
+    mode, problem = effective_mode(cfg, snap['standing'])
+    actions = []
+    with locked():
+        state = load_state()
+        acks = read_acks()
+        cands = compute_signals(snap, state, now, cfg)
+        apply_lifecycle(state, cands, acks, now, mode)
+        state['lastTickAt'] = now
+        stuck = {}
+        mt = auth_mtime()
+        if state.get('tokenExpiredMtime') is not None and state['tokenExpiredMtime'] != mt:
+            state['tokenExpiredMtime'] = None
+        for route in ROUTES:
+            pend = pending_signals(state, route, now)
+            standing = snap['standing'].get(route)
+            if mode == 'observe' or standing is None:
+                continue
+            fire = state['fire'].get(route)
+            update_fire_tracking(fire, standing, now)
+            d = decide_fire(standing, len(pend), fire, now)
+            if d.startswith('stuck:'):
+                stuck[route] = d[6:]
+            elif d == 'fire' and state.get('tokenExpiredMtime') is None:
+                actions.append((route, standing, pend))
+        state['stuck'] = stuck
+        save_state(state)
+        unattended = build_unattended(state, mode, now, snap['configRevs'], cfg, problem)
+        status = write_status(state, mode, unattended, now)
+    if once:
+        return status
+    results = [(route, standing, [k for k, _ in pend], fire_route(cfg, route, standing, pend))
+               for route, standing, pend in actions]
+    if results:
+        with locked():
+            state = load_state()
+            for route, standing, keys, (ok, code) in results:
+                if ok:
+                    state['fireFailures'][route] = 0
+                    state['fire'][route] = dict(at=now, noRun=(state['fire'].get(route) or {}).get('noRun', 0), counted=False)
+                    for k in keys:
+                        if k in state['signals']:
+                            state['signals'][k]['dispatchedAt'] = now
+                elif code == 401:
+                    state['tokenExpiredMtime'] = auth_mtime() or 0
+                else:
+                    state['fireFailures'][route] = state['fireFailures'].get(route, 0) + 1
+                    log(f'fallo al despertar al CEO ({route}): HTTP {code}')
+            save_state(state)
+            unattended = build_unattended(state, mode, now, snap['configRevs'], cfg, problem)
+            status = write_status(state, mode, unattended, now)
+    return status
+
+
+def cmd_run(args):
+    if args.once:
+        print(json.dumps(run_pass(once=True), ensure_ascii=False, indent=1))
+        return 0
+    while True:
+        try:
+            run_pass()
+        except Exception as exc:  # BD caída, config ilegible...: reintentar en la siguiente pasada
+            log(f'pasada fallida: {exc}')
+        time.sleep(POLL_SEC)
+
+
+# ---------------------------------------------------------------- CLI
+def out(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def last_verdict(acks, issue_id):
+    for a in reversed(acks):
+        if a.get('type') == 'ack' and a.get('issueId') == issue_id and a.get('verdict'):
+            return dict(verdict=a['verdict'], head=a.get('head'), decisionId=a.get('decisionId'))
+    return None
+
+
+def stale_decisions(rows, state):
+    """rows: [(id, identifier, issueId, heads)] de decisiones abiertas ceo.merge_ready."""
+    cur = {}
+    for k, e in (state.get('signals') or {}).items():
+        if e['kind'] == 'merge':
+            cur.setdefault(e['issueId'], set()).update(e['detail']['heads'])
+    res = []
+    for did, ident, iid, heads in rows:
+        have = {h for h in (heads or '').split(',') if h}
+        if iid not in cur or cur[iid] != have:
+            res.append(dict(id=did, identifier=ident))
+    return res
+
+
+def cmd_pending(args):
+    cfg = load_config()
+    now = time.time()
+    st = load_state()
+    if not st.get('lastTickAt') or now - st['lastTickAt'] > STATE_STALE_MIN * 60:
+        out({'error': 'detector parado'})
+        return 3
+    route = args.route
+    limit = args.limit if args.limit is not None else PENDING_LIMIT[route]
+    acks = read_acks()
+    pend = pending_signals(st, route, now)
+    sigs = []
+    for k, e in pend[:limit]:
+        sigs.append(dict(key=k, kind=e['kind'], identifier=e['identifier'], issueId=e['issueId'], project=e['project'],
+                         status=e['status'], title=e['title'], assigneeAgentId=e['assigneeAgentId'],
+                         detail=dict(e['detail'], previousVerdict=last_verdict(acks, e['issueId']))))
+    res = dict(mode=st.get('mode'), route=route, remaining=max(0, len(pend) - limit), signals=sigs)
+    if route == 'merge':
+        rows = q(f"""select d.id::text, coalesce(i.identifier,''), coalesce(d.metadata->>'issueId',''), coalesce(d.metadata->>'heads','')
+                     from decisions d left join issues i on i.id::text = d.metadata->>'issueId'
+                     where d.company_id='{cfg['companyId']}' and d.status='open'
+                       and d.origin_agent_id='{cfg['ceoAgentId']}' and d.rule_key='ceo.merge_ready'""")
+        res['staleDecisions'] = stale_decisions(rows, st)
+    out(res)
+    return 0
+
+
+def cmd_ack(args):
+    if args.cause not in CAUSES:
+        out({'error': 'etiqueta --cause inválida', 'validas': list(CAUSES)})
+        return 2
+    now = time.time()
+    with locked():
+        st = load_state()
+        e = (st.get('signals') or {}).get(args.key)
+        parts = args.key.split(':')
+        line = dict(type='ack', at=now, mode=st.get('mode'), key=args.key,
+                    issueId=(e['issueId'] if e else (parts[1] if len(parts) > 2 else None)),
+                    kind=(e['kind'] if e else parts[0]), outcome=args.outcome, cause=args.cause)
+        for name, val in (('verdict', args.verdict), ('head', args.head), ('decisionId', args.decision_id),
+                          ('note', args.note)):
+            if val:
+                line[name] = val
+        recheck = now + args.recheck_min * 60 if args.recheck_min else None
+        if recheck:
+            line['recheckAt'] = recheck
+        if e is None:
+            line['stale'] = True
+            append_ack(line)
+            out({'ok': False, 'error': 'clave no vigente', 'key': args.key})
+            return 2
+        append_ack(line)
+        e['ack'] = dict(at=now, outcome=args.outcome, cause=args.cause, mode=st.get('mode'),
+                        **({'recheckAt': recheck} if recheck else {}))
+        save_state(st)
+    out({'ok': True, 'key': args.key})
+    return 0
+
+
+def cmd_route(args):
+    cfg = load_config()
+    for r in ROUTES:
+        s = (cfg.get('standingIssues') or {}).get(r) or {}
+        if args.task in (s.get('id'), s.get('identifier')) and args.task:
+            print(r)
+            return 0
+    print('none')
+    return 0
+
+
+def fail_return(msg, code=4):
+    out({'ok': False, 'error': msg})
+    return code
+
+
+def cmd_return(args):
+    cfg = load_config()
+    co = cfg['companyId']
+    if cfg.get('mode') != 'act':
+        return fail_return('modo distinto de act')
+    if not SHA_RE.match(args.head or ''):
+        return fail_return('--head debe ser un sha de 40 caracteres')
+    if not re.match(r'^[A-Z]+-\d+$', args.identifier):
+        return fail_return('identificador inválido')
+    try:
+        with open(args.body_file) as f:
+            body = f.read()
+    except OSError as e:
+        return fail_return(f'no se puede leer --body-file: {e}')
+    if not 1 <= len(body) <= 20000:
+        return fail_return('el cuerpo debe tener entre 1 y 20000 caracteres')
+    rows = q(f"""select i.id::text, i.project_id::text, i.status, coalesce(i.execution_state->>'currentStageType',''),
+                        coalesce(i.execution_state->>'qaVerdict',''),
+                        coalesce(i.execution_state->'currentParticipant'->>'userId',''),
+                        coalesce(i.execution_state->'returnAssignee'->>'agentId',''),
+                        coalesce((select string_agg(h->>'headSha', ',') from jsonb_array_elements(
+                            case when jsonb_typeof(i.execution_state->'qaEvidence'->'handoffs')='array'
+                                 then i.execution_state->'qaEvidence'->'handoffs' else '[]'::jsonb end) h), '')
+                 from issues i where i.company_id='{co}' and i.identifier='{args.identifier}'""")
+    if not rows:
+        return fail_return('tarea no encontrada')
+    iid, pid, status, stage, verdict, participant, ret, heads = rows[0]
+    if pid not in (cfg.get('projects') or {}):
+        return fail_return('la tarea no pertenece a un proyecto supervisado')
+    if status != 'in_review' or stage != 'approval' or verdict != 'pass':
+        return fail_return(f'la tarea no está en etapa de aprobación con QA PASS (status={status}, etapa={stage}, qaVerdict={verdict})')
+    if participant != cfg.get('ownerUserId'):
+        return fail_return('el participante actual no es el propietario')
+    if args.head not in heads.split(','):
+        return fail_return('--head no es uno de los heads de QA de la tarea')
+    if not ret or not UUID_RE.match(ret):
+        return fail_return('la tarea no tiene returnAssignee')
+    ag = q(f"select status from agents where company_id='{co}' and id='{ret}'")
+    if not ag or ag[0][0] in ('terminated', 'paused'):
+        return fail_return(f"el Engineer de retorno no está disponible ({ag[0][0] if ag else 'inexistente'})")
+    now = time.time()
+    with locked():
+        rets = [a for a in read_acks() if a.get('type') == 'return']
+        if any(a.get('issueId') == iid and a.get('head') == args.head for a in rets):
+            return fail_return('ya se devolvió esta tarea para este head')
+        if sum(1 for a in rets if a.get('at', 0) > now - 86400) >= RETURN_MAX_24H:
+            return fail_return(f'más de {RETURN_MAX_24H} devoluciones en 24 h')
+    payload = {'status': 'todo', 'assigneeUserId': None, 'assigneeAgentId': ret, 'executionPolicy': None,
+               'comment': '**Triaje de merge (CEO): NO LISTA**\n\n' + body}
+    code, resp = api(cfg, 'PATCH', f'/api/issues/{iid}', payload)
+    if not 200 <= code < 300:
+        out({'ok': False, 'httpStatus': code,
+             'error': 'token de board caducado' if code == 401 else (resp if isinstance(resp, (dict, str)) else None)})
+        return 5
+    with locked():
+        append_ack(dict(type='return', at=now, mode=cfg.get('mode'), issueId=iid, identifier=args.identifier, head=args.head,
+                        assigneeAgentId=ret))
+    time.sleep(20)
+    row = q(f"select status, coalesce(assignee_agent_id::text,'') from issues where company_id='{co}' and id='{iid}'")[0]
+    busy = q(f"""select 1 from heartbeat_runs where company_id='{co}' and status in {ACTIVE_RUN} and (issue_id='{iid}' or context_snapshot->>'issueId'='{iid}')
+                 union select 1 from agent_wakeup_requests where company_id='{co}' and status in {PENDING_WAKE} and payload->>'issueId'='{iid}'""")
+    ok = row[0] in ('todo', 'in_progress') and row[1] == ret
+    out({'ok': ok, 'status': row[0], 'runQueued': bool(busy)})
+    return 0 if ok else 5
+
+
+def classify_decisions(rows):
+    """rows: [(rule_key, status, chosen, expiredReason, dismissed, ts)] -> [(ts, True|False)] acuerdo/desacuerdo."""
+    res = []
+    for rule, status, chosen, expired, dismissed, ts in rows:
+        if dismissed == 'true':
+            continue
+        if rule == 'ceo.merge_ready':
+            if chosen == 'ok' or (status == 'expired' and expired == 'target_completed'):
+                res.append((ts, True))
+            elif chosen == 'hold':
+                res.append((ts, False))
+        elif rule == 'ceo.merge_not_ready':
+            if chosen == 'ok':
+                res.append((ts, True))
+            elif chosen == 'disagree':
+                res.append((ts, False))
+    res.sort(key=lambda x: -x[0])
+    return res
+
+
+def cmd_report(args):
+    cfg = load_config()
+    now = time.time()
+    since = now - args.days * 86400
+    causes = {}
+    for a in read_acks():
+        if a.get('type') == 'ack' and a.get('at', 0) >= since and not a.get('stale'):
+            causes[a['cause']] = causes.get(a['cause'], 0) + 1
+    rows = q(f"""select rule_key, status, coalesce(chosen_option_id,''), coalesce(metadata->>'expiredReason',''),
+                        coalesce(metadata->>'dismissed',''), extract(epoch from coalesce(decided_at, updated_at))::bigint
+                 from decisions where company_id='{cfg['companyId']}' and origin_agent_id='{cfg['ceoAgentId']}'
+                   and rule_key in ('ceo.merge_ready','ceo.merge_not_ready')""")
+    cls = classify_decisions([(r[0], r[1], r[2], r[3], r[4], int(r[5])) for r in rows])
+    window = [c for c in cls if c[0] >= since]
+    last20 = cls[:20]
+    agree20 = sum(1 for _, ok in last20 if ok)
+    out(dict(days=args.days, causes=dict(sorted(causes.items(), key=lambda kv: -kv[1])),
+             agreement=dict(agree=sum(1 for _, ok in window if ok), disagree=sum(1 for _, ok in window if not ok)),
+             last20=dict(counted=len(last20), agree=agree20)))
+    ok = len(last20) == 20 and agree20 == 20
+    print('CORTE: OK' if ok else f'CORTE: NO ({agree20}/20)')
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('run')
+    r.add_argument('--once', action='store_true', help='una pasada, imprime status.json, sin escrituras a la API')
+    r.set_defaults(fn=cmd_run)
+    pe = sub.add_parser('pending')
+    pe.add_argument('--route', choices=ROUTES, required=True)
+    pe.add_argument('--limit', type=int)
+    pe.set_defaults(fn=cmd_pending)
+    a = sub.add_parser('ack')
+    a.add_argument('key')
+    a.add_argument('--outcome', choices=OUTCOMES, required=True)
+    a.add_argument('--cause', required=True)
+    a.add_argument('--verdict', choices=VERDICTS)
+    a.add_argument('--head')
+    a.add_argument('--decision-id')
+    a.add_argument('--recheck-min', type=int)
+    a.add_argument('--note')
+    a.set_defaults(fn=cmd_ack)
+    ro = sub.add_parser('route')
+    ro.add_argument('task')
+    ro.set_defaults(fn=cmd_route)
+    re_ = sub.add_parser('return')
+    re_.add_argument('identifier')
+    re_.add_argument('--head', required=True)
+    re_.add_argument('--body-file', required=True)
+    re_.set_defaults(fn=cmd_return)
+    rp = sub.add_parser('report')
+    rp.add_argument('--days', type=int, default=14)
+    rp.set_defaults(fn=cmd_report)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

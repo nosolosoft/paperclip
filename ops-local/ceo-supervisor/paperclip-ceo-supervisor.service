@@ -1,0 +1,15 @@
+[Unit]
+Description=Paperclip CEO supervisor detector
+After=paperclip.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/manu/proyectos/paperclip/ops-local/ceo-supervisor
+Environment=HOME=/home/manu
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -u supervisor.py run
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=default.target

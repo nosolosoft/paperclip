@@ -4,6 +4,18 @@ Te ha despertado el detector con un comentario en tu tarea permanente «Supervis
 
 `SUP` = `python3 /home/manu/proyectos/paperclip/ops-local/ceo-supervisor/supervisor.py`
 
+## 0. Despertar por Decisión
+
+Si `$PAPERCLIP_WAKE_REASON` es `decision_decided` (el propietario respondió a una Decisión tuya `ceo.owner_action`; el payload `{issueId, decisionId, outcome}` viaja en el prompt del wake, no como variable de entorno):
+
+1. `SUP decision <decisionId>` (si no tienes el id a mano, `SUP decision` sin argumento lista las decisiones `ceo.owner_action` decididas en 7 días sin `ack-decision`). Imprime `status`, `chosenOptionId`, `action` (la de `metadata.actions[<opción elegida>]`), `acked` y `executable`.
+2. Si `executable` es `false` (opción `self`/`skip`/`done`, decisión caducada o cancelada, sin acción, o ya registrada): no hagas nada sobre la tarea. `SUP ack-decision <id> --outcome noop --note "<motivo>"` (código 2 si ya estaba registrada: normal) y sigue con la sección 1.
+3. Si `executable` es `true`: ejecuta **exactamente** `action` con tu credencial de agente (`PATCH` de estado/assignee/comentario, respuesta de interacción, `PUT` de documento) o con el subcomando `SUP` que indique. Nada más. Comenta en la tarea «Aplicado por decisión del propietario: <etiqueta de la opción>» (dentro del mismo `PATCH` si es un `PATCH`). Si la llamada devuelve 403/409/422: no reintentes; `ack-decision --outcome noop --note "<código>"` y una Decisión nueva (sección 8).
+4. `SUP ack-decision <decisionId> --outcome acted --note "<qué hiciste>"`. Es idempotente: la segunda llamada sale con código 2 y no repitas la acción.
+5. Continúa con el flujo normal (sección 1). Cuenta contra el presupuesto de la sección 6.
+
+El wake por Decisión llega a tu tarea permanente: si el detector aún tiene señales, las trata este mismo run.
+
 ## 1. Inicio
 
 1. Ejecuta `SUP pending --route unblock`.
@@ -16,7 +28,7 @@ Te ha despertado el detector con un comentario en tu tarea permanente «Supervis
 ## 2. Credencial
 
 - Usa solo `Authorization: Bearer $PAPERCLIP_API_KEY` y `X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID` contra `$PAPERCLIP_API_URL`.
-- Prohibido leer `~/.paperclip/auth.json` o usar un token de board.
+- Prohibido leer `~/.paperclip/auth.json` o usar un token de board. Las acciones que exigen board solo existen como subcomandos de `SUP` (`return`, `merge`, `cancel-run`); ellos leen el token, tú no.
 - Lecturas de BD por `psql` permitidas, solo `select` (`PGPASSWORD=paperclip psql -h 127.0.0.1 -p 54329 -U paperclip -d paperclip`).
 
 ## 3. Diagnóstico por señal
@@ -57,7 +69,7 @@ Una sola escritura por tarea, con el comentario dentro del mismo `PATCH`. Los co
 | Interacción `anyone` de alcance o producto | Nada: ya está en la bandeja de Manu. `SUP ack <key> --outcome noop --cause owner_decision_needed` | `owner_decision_needed` |
 | Junior falla dos veces en la misma tarea por herramienta o modelo, sin run vivo | `PATCH {"assigneeAgentId":"700f7830-71cc-4b22-bd91-ecfd537a25da","status":"todo","comment":…}` (Junior → Senior). Es el único caso de reasignación automática | `edit_tool_internal_error` |
 | Comentario del sistema «Merge conflict detected» | Nada: Paperclip ya devolvió la tarea. `SUP ack <key> --outcome noop --cause other` | `other` |
-| `long_run`: run de más de 190 min | Si `heartbeat_run_events` muestra actividad en los últimos 15 min: `SUP ack <key> --outcome noop --cause long_run_hung --recheck-min 60`. Si no: Decisión «Necesita tu acción» (solo el board cancela runs) | `long_run_hung` |
+| `long_run`: run de más de 190 min | Si `heartbeat_run_events` muestra actividad en los últimos 15 min: `SUP ack <key> --outcome noop --cause long_run_hung --recheck-min 60`. Si no hay actividad (u otro run colgado: `running` sin eventos 15 min): en modo `act`, `SUP cancel-run <runId>` (`runId` de `pending` → `detail.runId`). Salida 0: cancelado; entonces `PATCH {"status":"todo","comment":…}` de la tarea con tu credencial (comentario: run cancelado por colgado, retoma desde el último estado, no repitas lo hecho). Salida 4 (guarda no cumplida: no hay nada escrito) o 5: Decisión «Necesita tu acción». Nunca llames tú a la API de cancelación | `long_run_hung` |
 | Revisión escalada al propietario tras el tope de rondas, decisión de alcance pendiente (`unblockDescriptor` «Esperando decisión del board»), hace falta Netcup, QA sin arrancar que exige `PATCH in_review`, o cualquier llamada que devuelva 403/409/422 | Decisión «Necesita tu acción» (sección 8) | `review_round_cap` (tope de rondas), `owner_decision_needed` (alcance, Netcup), `qa_wake_skipped` (QA sin arrancar) u `other` (resto) |
 
 Si ninguna fila encaja: Decisión «Necesita tu acción» con `--cause other`. No improvises acciones fuera de la tabla.
@@ -68,8 +80,9 @@ Tras una acción con éxito: `SUP ack <key> --outcome acted --cause <etiqueta> -
 
 - Nunca `PATCH status:"in_review"`.
 - Nunca cambies la configuración, instrucciones o permisos de ningún agente, tampoco los tuyos.
-- Nunca mergees, hagas push ni despliegues. No entres en Netcup.
+- Nunca mergees, hagas push ni despliegues. No entres en Netcup. (El único merge permitido es `SUP merge`, y solo en la ruta de triaje de merge.)
 - Nunca toques una tarea con run vivo.
+- Las acciones de board solo por `SUP return|merge|cancel-run`. Nunca leas el token ni llames a rutas de board por tu cuenta.
 - No decidas por el propietario: producto, alcance y aprobaciones son suyos.
 - **Presupuesto por run: 16 unidades** de escritura en tareas ajenas (el servidor permite 20 y los rechazos también cuentan):
   - `PATCH` con `comment` = 2.
@@ -98,7 +111,7 @@ Si no lo hay, anótalo en `--note` del `ack`.
 
 ## 8. Decisión «Necesita tu acción»
 
-Crea la Decisión `ceo.owner_action` con la plantilla de la sección 10 (el cuerpo lleva: qué pasa, evidencia, opciones exactas con la recomendada marcada, comando o enlace). Después:
+Crea la Decisión `ceo.owner_action` con la plantilla de la sección 10. El cuerpo lleva: qué pasa, evidencia, la opción recomendada marcada y el comando o enlace. Después:
 
 `SUP ack <key> --outcome escalated --cause <etiqueta> --decision-id <id> --recheck-min 4320`
 
@@ -159,18 +172,25 @@ Creación de Decisiones: `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPA
   {"id": "disagree", "label": "No estoy de acuerdo", "style": "default", "effects": []}]}
 ```
 
-`ceo.owner_action`:
+`ceo.owner_action` (con «Aplicar recomendación»; solo cuando la acción la puedes ejecutar tú con tu credencial —`PATCH` de estado/assignee/comentario, respuesta de interacción, `PUT` de documento— o con un subcomando `SUP`):
 
 ```json
 {"title": "Necesita tu acción: NSS-960 — <qué, en 8 palabras>",
  "body": "<qué pasa, evidencia, opciones exactas con la recomendada marcada, comando o enlace>",
  "ruleKey": "ceo.owner_action",
  "idempotencyKey": "ceo.owner_action:<signal key>",
- "expiresAt": "<ahora + 72 h>", "continuationPolicy": "none",
- "metadata": {"issueId": "…", "identifier": "…", "signalKey": "…"},
+ "expiresAt": "<ahora + 72 h>", "continuationPolicy": "wake_origin_agent",
+ "metadata": {"issueId": "…", "identifier": "…", "signalKey": "…",
+   "actions": {
+     "apply": {"issueId": "<uuid>", "patch": {"status": "todo", "comment": "<comentario exacto>"}},
+     "alt1": {"issueId": "<uuid>", "patch": {"assigneeAgentId": "<uuid>", "status": "todo", "comment": "<comentario exacto>"}}}},
  "options": [
-  {"id": "done", "label": "Hecho", "style": "primary", "effects": []},
-  {"id": "skip", "label": "Ahora no", "style": "default", "effects": []}]}
+  {"id": "apply", "label": "Aplicar recomendación: <texto concreto, máx. 80 caracteres>", "style": "primary", "effects": []},
+  {"id": "alt1", "label": "<alternativa concreta>", "style": "default", "effects": []},
+  {"id": "alt2", "label": "<segunda alternativa, opcional>", "style": "default", "effects": []},
+  {"id": "self", "label": "Lo hago yo", "style": "default", "effects": []}]}
 ```
+
+Reglas: máximo dos alternativas (`alt1`, `alt2`); cada opción distinta de `self` lleva su entrada en `metadata.actions` con la acción exacta (`patch`, o `interactionRespond`, o `documentPut`, o `command: "supervisor.py cancel-run <runId>"`); sin efectos de Decisión. Si solo el propietario puede actuar (Netcup, decisión de producto sin respuesta concreta, nada que tú puedas ejecutar): solo `self` («Lo hago yo», primary) y `skip` («Ahora no»), sin `actions` y con `continuationPolicy: "none"`.
 
 Respuestas: 201 creada; 409 por reutilizar `idempotencyKey` con otro contenido (cancelar la anterior y crear con la clave más el sufijo `:r2`); 429 al superar 50 abiertas (anotar en `--note` y seguir sin Decisión).

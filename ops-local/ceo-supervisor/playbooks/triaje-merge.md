@@ -1,8 +1,12 @@
 # Playbook CEO: triaje de merge
 
-Te ha despertado el detector con un comentario en tu tarea permanente «Supervisión CEO: triaje de merge». Cada señal es una tarea `in_review` en etapa `approval` con QA PASS y una o más PRs. Tu trabajo es dejar un veredicto sobre el head exacto. **Nunca apruebas la etapa ni mergeas**: mergea Manu. Responde en español.
+Te ha despertado el detector con un comentario en tu tarea permanente «Supervisión CEO: triaje de merge». Cada señal es una tarea `in_review` en etapa `approval` con QA PASS y una o más PRs. Tu trabajo es dejar un veredicto sobre el head exacto. **Nunca apruebas la etapa ni mergeas con `gh` directamente**: en modo `shadow` mergea Manu; en modo `act` mergeas solo con `SUP merge` tras un veredicto `LISTA`. Responde en español.
 
 `SUP` = `python3 /home/manu/proyectos/paperclip/ops-local/ceo-supervisor/supervisor.py`
+
+## 0. Despertar por Decisión
+
+Si `$PAPERCLIP_WAKE_REASON` es `decision_decided` (el payload `{issueId, decisionId, outcome}` viaja en el prompt del wake): sigue la sección 0 de `/home/manu/proyectos/paperclip/ops-local/ceo-supervisor/playbooks/desbloqueo.md` (`SUP decision <decisionId>`, ejecutar `action` con tu credencial, comentar «Aplicado por decisión del propietario: <opción>», `SUP ack-decision <id> --outcome acted|noop`; si `executable` es `false`, no hacer nada) y después continúa con la sección 1.
 
 ## 1. Inicio
 
@@ -46,8 +50,13 @@ Si `detail.previousVerdict.head` coincide con el head actual y solo cambió `mer
 Las siete comprobaciones de la sección 3 del comando superadas sobre el head exacto. En este orden:
 
 1. Comentario en la tarea: `POST /api/issues/<id>/comments` con el cuerpo «Comentario de veredicto LISTA» de la sección 9.
-2. Decisión `ceo.merge_ready` (plantilla de la sección 9), **después** del comentario.
-3. `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha> --decision-id <id>`
+2. `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha>` (obligatorio antes de mergear: `SUP merge` exige este ack; en `shadow` se repite en el paso 4 con `--decision-id`).
+3. **Modo `shadow`:** Decisión `ceo.merge_ready` (sección 9), **después** del comentario; `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha> --decision-id <id>`. Manu mergea.
+4. **Modo `act`:** `SUP merge <NSS-n> --head <sha>` (hace `gh pr merge <N> -R <repo> --merge --match-head-commit <sha>` tras comprobar modo, QA PASS, head vigente de la PR, PR OPEN/MERGEABLE, checks verdes, un solo merge por head y máx. 10 en 24 h; NUNCA ejecutes `gh pr merge` tú). Códigos de salida:
+   - `0`: mergeada y puerta de QA/merge cerrada. Decisión informativa `ceo.merged` (sección 9) y `SUP ack <key> --outcome acted --cause merge_ready --verdict LISTA --head <sha> --decision-id <id>`.
+   - `6`: mergeada, pero la puerta no se cerró en 120 s. **No reintentes.** Decisión `ceo.merged` y `SUP ack <key> --outcome acted --cause merge_ready --verdict LISTA --head <sha> --decision-id <id> --note "merge escrito, puerta sin cerrar (exit 6)"`.
+   - `4` (guarda no cumplida) o `5` (fallo de `gh`): no se ha mergeado nada. Vuelve al comportamiento de `shadow`: Decisión `ceo.merge_ready` (Manu mergea) y `SUP ack <key> --outcome commented --cause merge_ready --verdict LISTA --head <sha> --decision-id <id> --note "<salida de merge>"`.
+   - Si una señal cubre varias PRs (varios heads), ejecuta `SUP merge` por cada head, en el orden de la cadena simulada; si alguna falla con 4/5, las siguientes no se mergean y todo vuelve al comportamiento de `shadow` para las restantes.
 
 ## 5. Veredicto `NO_LISTA`
 
@@ -74,7 +83,7 @@ Sin tiempo, sin revisor, sin repo local o git < 2.38. Decisión `ceo.owner_actio
 ## 7. Reglas
 
 - Nunca `PATCH status:"in_review"`, ni cambies la configuración, instrucciones o permisos de ningún agente.
-- Nunca mergees, hagas push, comentes en GitHub ni despliegues. No entres en Netcup.
+- Nunca `gh pr merge` ni push directo, no comentes en GitHub, no despliegues. No entres en Netcup. El único merge permitido es `SUP merge` (modo `act`, veredicto `LISTA` ya registrado con `ack`). Nunca leas el token de board: las acciones de board solo por `SUP return|merge|cancel-run`.
 - Nunca apruebes la etapa de aprobación ni la cierres a `done`.
 - El veredicto vale solo para el head citado.
 - No toques una tarea con run vivo.
@@ -135,18 +144,39 @@ Creación de Decisiones: `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPA
   {"id": "disagree", "label": "No estoy de acuerdo", "style": "default", "effects": []}]}
 ```
 
-`ceo.owner_action`:
+`ceo.merged` (modo `act`, informativa, tras `SUP merge` con salida 0 o 6; en lugar de `ceo.merge_ready`):
+
+```json
+{"title": "Mergeada: NSS-947 · nosolosoft/pathtime#197",
+ "body": "<el comentario de veredicto + resultado de `SUP merge` (puerta cerrada: sí/no)>",
+ "ruleKey": "ceo.merged",
+ "idempotencyKey": "ceo.merged:<issueId>:<heads>",
+ "expiresAt": "<ahora + 48 h>", "continuationPolicy": "none",
+ "metadata": {"issueId": "<uuid>", "identifier": "NSS-947", "heads": "<heads unidos por coma>", "signalKey": "<key>"},
+ "options": [
+  {"id": "ok", "label": "Enterado", "style": "primary", "effects": []},
+  {"id": "disagree", "label": "No debió mergearse", "style": "default", "effects": []}]}
+```
+
+`ceo.owner_action` (con «Aplicar recomendación»; solo cuando la acción la puedes ejecutar tú con tu credencial —`PATCH` de estado/assignee/comentario, respuesta de interacción, `PUT` de documento— o con un subcomando `SUP`):
 
 ```json
 {"title": "Necesita tu acción: NSS-960 — <qué, en 8 palabras>",
  "body": "<qué pasa, evidencia, opciones exactas con la recomendada marcada, comando o enlace>",
  "ruleKey": "ceo.owner_action",
  "idempotencyKey": "ceo.owner_action:<signal key>",
- "expiresAt": "<ahora + 72 h>", "continuationPolicy": "none",
- "metadata": {"issueId": "…", "identifier": "…", "signalKey": "…"},
+ "expiresAt": "<ahora + 72 h>", "continuationPolicy": "wake_origin_agent",
+ "metadata": {"issueId": "…", "identifier": "…", "signalKey": "…",
+   "actions": {
+     "apply": {"issueId": "<uuid>", "patch": {"status": "todo", "comment": "<comentario exacto>"}},
+     "alt1": {"issueId": "<uuid>", "patch": {"assigneeAgentId": "<uuid>", "status": "todo", "comment": "<comentario exacto>"}}}},
  "options": [
-  {"id": "done", "label": "Hecho", "style": "primary", "effects": []},
-  {"id": "skip", "label": "Ahora no", "style": "default", "effects": []}]}
+  {"id": "apply", "label": "Aplicar recomendación: <texto concreto, máx. 80 caracteres>", "style": "primary", "effects": []},
+  {"id": "alt1", "label": "<alternativa concreta>", "style": "default", "effects": []},
+  {"id": "alt2", "label": "<segunda alternativa, opcional>", "style": "default", "effects": []},
+  {"id": "self", "label": "Lo hago yo", "style": "default", "effects": []}]}
 ```
+
+Reglas: máximo dos alternativas (`alt1`, `alt2`); cada opción distinta de `self` lleva su entrada en `metadata.actions` con la acción exacta (`patch`, `interactionRespond`, `documentPut` o `command` de `SUP`); sin efectos de Decisión. Si solo el propietario puede actuar (Netcup, producto sin respuesta concreta, nada que tú puedas ejecutar): solo `self` («Lo hago yo», primary) y `skip` («Ahora no»), sin `actions` y con `continuationPolicy: "none"`.
 
 Respuestas: 201 creada; 409 por reutilizar `idempotencyKey` con otro contenido (cancelar la anterior y crear con la clave más el sufijo `:r2`); 429 al superar 50 abiertas (anotar en `--note` y seguir sin Decisión).

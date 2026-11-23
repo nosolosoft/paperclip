@@ -417,6 +417,234 @@ class CliTests(unittest.TestCase):
         self.assertNotIn(k, sim.state['tombstones'])
 
 
+class BoardCmdTests(unittest.TestCase):
+    """merge, cancel-run, decision/ack-decision y vigilancia post-devolución, con q/gh/http sustituidos."""
+    IID = 'iid'
+    PID = '33333333-3333-3333-3333-333333333333'
+    RUN = '55555555-5555-5555-5555-555555555555'
+    DID = '66666666-6666-6666-6666-666666666666'
+
+    def setUp(self):
+        CliTests.setUp(self)
+        self.orig_gh = s.run_gh
+        self.json_dumps = self.json.dumps
+        s.run_gh = self.fake_gh
+        self.gh_calls = []
+        self.pr = dict(headRefOid='b' * 40, state='OPEN', mergeable='MERGEABLE', mergeStateStatus='CLEAN',
+                       statusCheckRollup=[{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
+                                          {'context': 'x', 'state': 'SUCCESS'}])
+        self.merge_rc = 0
+        self.closed = True
+        st = s.empty_state()
+        st['mode'] = 'act'
+        s.save_state(st)
+        s.append_ack(dict(type='ack', at=s.time.time(), issueId='iid', verdict='LISTA', head='b' * 40, kind='merge'))
+        self.run_row = ['running', ENG, '200', self.PID, '0']
+        self.dec_rows = [[self.DID, 'decided', 'apply', 'ceo.owner_action', 'standing',
+                          '{"actions":{"apply":{"issueId":"x","patch":{"status":"todo"}}},"issueId":"x"}', 'NSS-1']]
+
+    def tearDown(self):
+        s.run_gh = self.orig_gh
+        CliTests.tearDown(self)
+
+    def fake_gh(self, args, timeout=90):
+        self.gh_calls.append(args)
+        if args[:2] == ['pr', 'view']:
+            return 0, self.json.dumps(self.pr), ''
+        return self.merge_rc, '', 'boom' if self.merge_rc else ''
+
+    def fake_http(self, method, url, token, body=None, timeout=30):
+        self.calls.append((method, url, token, body))
+        return self.http_code, {}
+
+    def run_return(self, head='b' * 40, body=None):
+        return CliTests.run_return(self, head, body)
+
+    def fake_q(self, sql):
+        if 'from agents' in sql:
+            return [['idle']]
+        if 'select status, coalesce(assignee_agent_id' in sql:
+            return [self.after]
+        if '/*pairs*/' in sql:
+            return [['b' * 40, 'https://github.com/o/r/pull/7']]
+        if 'from issues i where' in sql:
+            return [self.row] if self.row else []
+        if 'qa_merge_gate_completed' in sql:
+            return [['1']] if self.closed else []
+        if 'from heartbeat_runs r' in sql:
+            return [self.run_row]
+        if 'from decisions d' in sql:
+            return self.dec_rows
+        return []
+
+    def call(self, *argv):
+        import io, contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = s.main(list(argv))
+        return rc, buf.getvalue()
+
+    def merge(self, head='b' * 40):
+        return self.call('merge', 'NSS-10', '--head', head)[0]
+
+    def merged_calls(self):
+        return [c for c in self.gh_calls if c[:2] == ['pr', 'merge']]
+
+    def test_merge_ok(self):
+        self.assertEqual(self.merge(), 0)
+        self.assertEqual(self.merged_calls(), [['pr', 'merge', '7', '-R', 'o/r', '--merge', '--match-head-commit', 'b' * 40]])
+        self.assertEqual(len([a for a in s.read_acks() if a['type'] == 'merge']), 1)
+        self.assertEqual(self.merge(), 4)  # mismo head: no repite
+        self.assertEqual(len(self.merged_calls()), 1)
+
+    def test_merge_guards(self):
+        import os
+        bad = []
+        self.cfg['mode'] = 'shadow'
+        self.json.dump(self.cfg, open(os.environ['CEO_SUPERVISOR_CONFIG'], 'w'))
+        bad.append(self.merge())
+        self.cfg['mode'] = 'act'
+        self.json.dump(self.cfg, open(os.environ['CEO_SUPERVISOR_CONFIG'], 'w'))
+        st = s.load_state(); st['mode'] = 'observe'; s.save_state(st)  # el detector degradó a observe
+        bad.append(self.merge())
+        st['mode'] = 'act'; s.save_state(st)
+        bad.append(self.merge(head='c' * 40))  # no es head de QA
+        self.row[3] = 'review'
+        bad.append(self.merge())
+        self.row[3] = 'approval'
+        for k, v in (('state', 'MERGED'), ('mergeable', 'CONFLICTING'), ('headRefOid', 'c' * 40)):
+            old = self.pr[k]
+            self.pr[k] = v
+            bad.append(self.merge())
+            self.pr[k] = old
+        self.pr['statusCheckRollup'] = [{'name': 'ci', 'status': 'IN_PROGRESS', 'conclusion': ''}]
+        bad.append(self.merge())
+        self.pr['statusCheckRollup'] = [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]
+        bad.append(self.merge())
+        self.pr['statusCheckRollup'] = []
+        self.assertEqual(bad, [4] * len(bad))
+        self.assertEqual(self.merged_calls(), [])
+        self.assertEqual([a for a in s.read_acks() if a['type'] == 'merge'], [])
+
+    def test_merge_needs_lista_ack_and_cap(self):
+        import os
+        os.remove(s.sp('acks.jsonl'))
+        self.assertEqual(self.merge(), 4)  # sin veredicto LISTA registrado
+        s.append_ack(dict(type='ack', at=s.time.time(), issueId='iid', verdict='LISTA', head='b' * 40, kind='merge'))
+        for n in range(s.MERGE_MAX_24H):
+            s.append_ack(dict(type='merge', at=s.time.time(), issueId=f'o{n}', head='a' * 40))
+        self.assertEqual(self.merge(), 4)
+        self.assertEqual(self.merged_calls(), [])
+
+    def test_merge_gh_failure_and_gate_pending(self):
+        self.merge_rc = 1
+        self.assertEqual(self.merge(), 5)
+        self.assertEqual([a for a in s.read_acks() if a['type'] == 'merge'], [])
+        self.merge_rc = 0
+        self.closed = False
+        self.assertEqual(self.merge(), 6)  # escrito, gate sin cerrar: no reintentar
+        self.assertEqual(len([a for a in s.read_acks() if a['type'] == 'merge']), 1)
+        self.assertEqual(self.merge(), 4)
+
+    def test_cancel_run_ok_and_guards(self):
+        rc, _ = self.call('cancel-run', self.RUN)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.calls[0][:2], ('POST', f'http://x/api/heartbeat-runs/{self.RUN}/cancel'))
+        self.assertEqual(self.calls[0][2], 'SECRETTOKEN123')
+        self.assertEqual(self.call('cancel-run', self.RUN)[0], 4)  # ya cancelado
+        self.calls.clear()
+        other = '77777777-7777-7777-7777-777777777777'
+        for row in (['queued', ENG, '300', self.PID, '0'], ['running', ENG, '100', self.PID, '0'],
+                    ['running', ENG, '300', self.PID, '2'], ['running', ENG, '300', 'otro', '0'],
+                    ['running', self.cfg['ceoAgentId'], '300', self.PID, '0']):
+            self.run_row = row
+            self.assertEqual(self.call('cancel-run', other)[0], 4, row)
+        self.assertEqual(self.call('cancel-run', 'zz')[0], 4)
+        self.assertEqual(self.calls, [])
+
+    def test_cancel_run_mode_cap_and_http_error(self):
+        for n in range(s.CANCEL_MAX_24H):
+            s.append_ack(dict(type='cancel_run', at=s.time.time(), runId=f'r{n}'))
+        self.assertEqual(self.call('cancel-run', self.RUN)[0], 4)
+        os_ack = s.sp('acks.jsonl')
+        open(os_ack, 'w').write('')
+        self.http_code = 500
+        self.assertEqual(self.call('cancel-run', self.RUN)[0], 5)
+        self.assertEqual([a for a in s.read_acks() if a['type'] == 'cancel_run'], [])
+        st = s.load_state(); st['mode'] = 'shadow'; s.save_state(st)
+        self.http_code = 200
+        self.assertEqual(self.call('cancel-run', self.RUN)[0], 4)
+
+    def test_decision_and_ack_idempotent(self):
+        rc, o = self.call('decision', self.DID)
+        v = self.json.loads(o)
+        self.assertEqual(rc, 0)
+        self.assertTrue(v['executable'])
+        self.assertEqual(v['action']['patch']['status'], 'todo')
+        self.assertEqual(self.call('ack-decision', self.DID, '--outcome', 'acted')[0], 0)
+        self.assertEqual(self.call('ack-decision', self.DID, '--outcome', 'acted')[0], 2)
+        v = self.json.loads(self.call('decision', self.DID)[1])
+        self.assertTrue(v['acked'])
+        self.assertFalse(v['executable'])
+
+    def test_decision_self_skip_not_executable(self):
+        for chosen in ('self', 'skip'):
+            self.dec_rows[0][2] = chosen
+            v = self.json.loads(self.call('decision', self.DID)[1])
+            self.assertFalse(v['executable'], chosen)
+        self.dec_rows[0][1:3] = ['expired', '']
+        self.assertFalse(self.json.loads(self.call('decision', self.DID)[1])['executable'])
+        self.dec_rows = []
+        self.assertEqual(self.call('decision', self.DID)[0], 2)
+        self.assertEqual(self.call('ack-decision', self.DID, '--outcome', 'noop')[0], 2)
+
+    def test_decision_wake_is_not_a_problem_for_fire(self):
+        st = dict(route='unblock', status='done', live=True, assignedToCeo=True, hidden=False,
+                  lastWake=dict(status='queued', reason='decision_decided', at=500), lastRunAt=None)
+        self.assertEqual(s.decide_fire(st, 1, dict(at=100, noRun=0), 1000), 'wait')
+        st.update(live=False, lastWake=dict(status='completed', reason='decision_decided', at=500), lastRunAt=600)
+        self.assertEqual(s.decide_fire(st, 1, dict(at=100, noRun=0), 1000), 'fire')
+
+    def test_report_counts_merged(self):
+        cls = s.classify_decisions([('ceo.merged', 'decided', 'ok', '', '', 5), ('ceo.merged', 'decided', 'disagree', '', '', 4),
+                                    ('ceo.merged', 'expired', '', '', '', 3), ('ceo.merged', 'decided', 'ok', '', 'true', 2)])
+        self.assertEqual(cls, [(5, True), (4, False), (3, True)])
+
+    def test_qa_watch_after_return(self):
+        t = 1000.0
+        st = s.empty_state()
+        st['qaWatch']['i1'] = dict(identifier='NSS-9', head='a' * 40, returnedAt=t, inReviewAt=None, missing=False)
+        W = lambda **k: {'i1': dict(dict(status='in_review', ok=False, verdict=''), **k)}
+        s.update_qa_watch(st, W(status='in_progress'), t + 60)
+        self.assertIsNone(st['qaWatch']['i1']['inReviewAt'])
+        s.update_qa_watch(st, W(), t + 120)  # entra en in_review
+        s.update_qa_watch(st, W(), t + 120 + 14 * 60)
+        self.assertFalse(st['qaWatch']['i1']['missing'])
+        s.update_qa_watch(st, W(), t + 120 + 16 * 60)
+        self.assertTrue(st['qaWatch']['i1']['missing'])
+        un = s.build_unattended(st, 'act', t + 2000, 0, {}, None)
+        self.assertEqual([(u['identifier'], u['reason']) for u in un], [('NSS-9', 'qa_missing_after_return')])
+        s.update_qa_watch(st, W(ok=True), t + 3000)  # QA montada: se limpia
+        self.assertEqual(st['qaWatch'], {})
+        self.assertEqual(s.build_unattended(st, 'act', t + 3000, 0, {}, None), [])
+
+    def test_qa_watch_cleanup(self):
+        t = 1000.0
+        for w, now in ((dict(status='done', ok=False, verdict=''), t + 10), (dict(status='in_review', ok=False, verdict='fail'), t + 10),
+                       (None, t + s.QA_WATCH_DAYS * 86400 + 1)):
+            st = s.empty_state()
+            st['qaWatch']['i1'] = dict(identifier='NSS-9', head='a', returnedAt=t, inReviewAt=None, missing=False)
+            s.update_qa_watch(st, {'i1': w} if w else {}, now)
+            self.assertEqual(st['qaWatch'], {})
+
+    def test_return_records_watch(self):
+        self.row = ['iid', self.PID, 'in_review', 'approval', 'pass', 'owner', ENG, 'b' * 40]
+        rc, _ = CliTests.run_return(self)
+        self.assertEqual(rc, 0)
+        w = s.load_state()['qaWatch']['iid']
+        self.assertEqual((w['identifier'], w['head'], w['missing']), ('NSS-10', 'b' * 40, False))
+
+
 ENG = '44444444-4444-4444-4444-444444444444'
 
 

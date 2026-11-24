@@ -122,17 +122,50 @@ export function DecisionTriageStrip({ item, companyId, agents }: DecisionTriageS
     onError: onError("remove from queue"),
   });
   const routeToAgent = useMutation({
-    mutationFn: (agent: Agent) => {
+    mutationFn: async (agent: Agent) => {
       if (!relatedIssueId) throw new Error("This decision has no linked task to route from.");
+      const issue = await issuesApi.get(relatedIssueId);
       const mention = `[@${agent.name}](${buildAgentMentionHref(agent.id)})`;
-      const body =
-        `${mention} — could you look at this decision${taskRef ? ` on ${taskRef.identifier}` : ""}, `
+      const ref = taskRef ? ` on ${taskRef.identifier}` : "";
+      const stage = issue.executionState?.currentStageType ?? null;
+      const inActiveStage = stage === "review" || stage === "approval";
+      const baseBody =
+        `${mention} — could you look at this decision${ref}, `
         + `prepare a recommendation, and re-surface it on the decisions desk? (routed from the desk)`;
-      return issuesApi.addComment(relatedIssueId, body);
+      if (inActiveStage) {
+        // Reassigning would bypass the execution stage; keep the comment-only path.
+        await issuesApi.addComment(relatedIssueId, baseBody);
+        return { agent, assigned: false as const };
+      }
+      const previousAgentName = (agents ?? []).find((a) => a.id === issue.assigneeAgentId)?.name;
+      const previousAssignee = issue.assigneeAgentId
+        ? `agent ${previousAgentName ? `${previousAgentName} ` : ""}(${issue.assigneeAgentId})`
+        : issue.assigneeUserId
+          ? `user ${issue.assigneeUserId}`
+          : "nobody";
+      const body =
+        `${baseBody}\n\nThis task was assigned to you from the desk. Previous assignee: ${previousAssignee} `
+        + `(previous status: ${issue.status}). When your recommendation is posted, hand the task back to them.`;
+      const needsReopen = issue.status === "blocked" || issue.status === "done" || issue.status === "in_review";
+      await issuesApi.update(relatedIssueId, {
+        assigneeAgentId: agent.id,
+        assigneeUserId: null,
+        ...(needsReopen ? { status: "todo" } : {}),
+        comment: body,
+      });
+      return { agent, assigned: true as const };
     },
-    onSuccess: (_result, agent) => {
+    onSuccess: ({ agent, assigned }) => {
       invalidate();
-      pushToast({ title: `Asked ${agent.name} for a recommendation`, tone: "success" });
+      pushToast(
+        assigned
+          ? { title: `Assigned the task to ${agent.name}`, body: "They were woken to prepare a recommendation.", tone: "success" }
+          : {
+              title: `Commented for ${agent.name} without reassigning`,
+              body: "The task is in an active review/approval stage, so it was not reassigned and the agent may not be woken.",
+              tone: "info",
+            },
+      );
     },
     onError: onError("ask that agent for a recommendation"),
   });
@@ -419,10 +452,10 @@ function DropdownMenuSeparatorLike() {
 }
 
 /**
- * "Ask agent for recommendation" — posts a mention-comment on the linked task
- * asking the agent to prepare a recommendation and re-surface the decision. It
- * does not reassign the task, so the label says exactly what it does
- * (Previously labeled "Route to agent".)
+ * "Ask agent for recommendation" — assigns the linked task to the chosen agent
+ * (reopening it to todo when blocked/done/in_review) with a comment asking for a
+ * recommendation, so the agent is actually woken. Tasks in an active
+ * review/approval stage are not reassigned; a comment is posted instead.
  */
 function AskAgentPicker({
   agents,
@@ -445,10 +478,10 @@ function AskAgentPicker({
           size="xs"
           className="h-7 gap-1"
           disabled={disabled || active.length === 0}
-          title={disabledReason}
+          title={disabledReason ?? "Assigns the task to the chosen agent (reopened to todo if blocked or done) so it gets woken"}
         >
           <UserPlus className="h-3.5 w-3.5" />
-          Ask agent for recommendation
+          Ask agent (assigns task)
           <ChevronDown className="h-3 w-3" />
         </Button>
       </DropdownMenuTrigger>

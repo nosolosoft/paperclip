@@ -378,7 +378,8 @@ class CliTests(unittest.TestCase):
         rc, _ = self.run_return()
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.calls[0][3]['executionPolicy'], None)
+        self.assertEqual(set(self.calls[0][3]), {'status', 'comment'})  # solicitar cambios nativo
+        self.assertEqual(self.calls[0][3]['status'], 'in_progress')
         self.assertEqual(self.calls[0][2], 'SECRETTOKEN123')
         rc, _ = self.run_return()  # mismo head: rechazado
         self.assertEqual(rc, 4)

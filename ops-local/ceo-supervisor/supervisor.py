@@ -1013,7 +1013,11 @@ def cmd_return(args):
             return fail_return('ya se devolvió esta tarea para este head')
         if sum(1 for a in rets if a.get('at', 0) > now - 86400) >= RETURN_MAX_24H:
             return fail_return(f'más de {RETURN_MAX_24H} devoluciones en 24 h')
-    payload = {'status': 'todo', 'assigneeUserId': None, 'assigneeAgentId': ret, 'executionPolicy': None,
+    # Transición nativa «solicitar cambios» de la etapa de aprobación: el token de board actúa como el
+    # propietario (aprobador activo); status distinto de in_review con comentario => changes_requested,
+    # vuelve a returnAssignee y conserva la política (QA volverá a revisar). No usar todo/executionPolicy:null:
+    # eso es el override de board que borra executionState (422 final_participant_required en NSS-939).
+    payload = {'status': 'in_progress',
                'comment': '**Triaje de merge (CEO): NO LISTA**\n\n' + body}
     code, resp = api(cfg, 'PATCH', f'/api/issues/{iid}', payload)
     applied = 200 <= code < 300

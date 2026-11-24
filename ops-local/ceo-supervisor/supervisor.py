@@ -469,7 +469,10 @@ def decide_fire(standing, pending_count, last_fire, now):
         return f"stuck:status_{standing['status']}"
     lw = standing.get('lastWake')
     fat = int(last_fire['at']) if last_fire else 0   # los epochs de BD van truncados al segundo
+    # issue_status_done: wake de continuación de una Decisión sobre la tarea permanente
+    # cerrada; no bloquea al CEO, el disparo del detector la reabre.
     if (last_fire and lw and lw['at'] >= fat and lw['status'] == 'skipped'
+            and lw.get('reason') != 'issue_status_done'
             and int(lw['at'] // 86400) == int(now // 86400)):
         return f"stuck:{lw['reason'] or 'wake_skipped'}"
     if (last_fire and last_fire.get('noRun', 0) >= NO_RUN_MAX

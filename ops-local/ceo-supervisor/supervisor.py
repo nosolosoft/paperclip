@@ -245,16 +245,17 @@ def snapshot(cfg, watch_ids=()):
         if not sid or not UUID_RE.match(sid):
             standing[route] = None
             continue
-        rows = q(f"""select status, coalesce(assignee_agent_id::text,''), (hidden_at is not null)
+        rows = q(f"""select status, coalesce(assignee_agent_id::text,''), (hidden_at is not null), (assignee_user_id is null)
                      from issues where company_id='{co}' and id='{sid}'""")
         status, assignee, hidden = (rows[0][0], rows[0][1], rows[0][2] == 't') if rows else (None, '', False)
+        no_user = bool(rows) and rows[0][3] == 't'
         wake = q(f"""select status, coalesce(reason,''), extract(epoch from created_at)::bigint
                      from agent_wakeup_requests where company_id='{co}' and agent_id='{ceo}' and payload->>'issueId'='{sid}'
                      order by created_at desc limit 1""")
         run = q(f"""select max(extract(epoch from created_at))::bigint from heartbeat_runs
                     where company_id='{co}' and agent_id='{ceo}' and (issue_id::text='{sid}' or context_snapshot->>'issueId'='{sid}')""")
         standing[route] = dict(route=route, id=sid, identifier=sc.get('identifier', ''), status=status, live=sid in busy,
-                               assignedToCeo=(assignee == ceo), hidden=hidden,
+                               assignedToCeo=(assignee == ceo), hidden=hidden, unassigned=(assignee == '' and no_user),
                                lastWake=(dict(status=wake[0][0], reason=wake[0][1], at=int(wake[0][2])) if wake else None),
                                lastRunAt=(int(run[0][0]) if run and run[0][0] else None))
 
@@ -284,8 +285,8 @@ def snapshot(cfg, watch_ids=()):
                  jsonb_object_keys(case when jsonb_typeof(a.adapter_config->'env')='object' then a.adapter_config->'env'
                                         else '{{}}'::jsonb end) k
                  where a.company_id='{co}' and a.id='{ceo}'""")]
-    decided = [(r[0], r[1], int(r[2])) for r in q(f"""/*decided*/ select d.id::text, coalesce(d.metadata->>'identifier', i.identifier, ''),
-                   extract(epoch from d.decided_at)::bigint
+    decided = [(r[0], r[1], int(r[2]), r[3], r[4]) for r in q(f"""/*decided*/ select d.id::text, coalesce(d.metadata->>'identifier', i.identifier, ''),
+                   extract(epoch from d.decided_at)::bigint, d.rule_key, coalesce(d.metadata->>'issueId','')
                  from decisions d left join issues i on i.id = d.origin_issue_id
                  where d.company_id='{co}' and d.origin_agent_id='{ceo}'
                    and (d.rule_key='ceo.owner_action' or (d.rule_key='ceo.merge_approval' and d.chosen_option_id='merge'))
@@ -309,7 +310,11 @@ def _cand(cfg, i, kind, route, key, detail_extra=None, **timing):
                 assigneeAgentId=i['agent'] or None, detail=detail, **timing)
 
 
-def compute_signals(snap, state, now, cfg):
+def final_decision_ids(acks):
+    return {a.get('decisionId') for a in acks if a.get('type') == 'decision_ack' and a.get('outcome') in ('acted', 'noop')}
+
+
+def compute_signals(snap, state, now, cfg, acks=()):
     """Calcula las claves vigentes. Muta solo state['track'] (idle/blockedSeen/free). Sin E/S."""
     exclude = set(cfg.get('exclude') or [])
     track = state.setdefault('track', {})
@@ -372,6 +377,20 @@ def compute_signals(snap, state, now, cfg):
     for name in ('idle', 'blockedSeen', 'free'):
         for iid in [k for k in track[name] if k not in live]:
             del track[name][iid]
+    done = final_decision_ids(acks)
+    for r in snap.get('decided') or []:
+        did, ident, _at = r[0], r[1], r[2]
+        rule = r[3] if len(r) > 3 else 'ceo.owner_action'
+        tid = (r[4] if len(r) > 4 else '') or ''
+        if did in done:
+            continue
+        i = issues.get(tid) or {}
+        cands.append(dict(key=f'decision:{did}', kind='decision',
+                          route='merge' if rule == 'ceo.merge_approval' else 'unblock',
+                          issueId=tid or None, identifier=ident or i.get('identifier') or 'decision',
+                          project=(cfg.get('projects') or {}).get(i.get('project'), i.get('project')),
+                          status=i.get('status'), title=i.get('title'), assigneeAgentId=i.get('agent') or None,
+                          detail=dict(decisionId=did, ruleKey=rule, decidedAt=_at), dueDelay=0))
     return cands
 
 
@@ -425,7 +444,7 @@ def pending_signals(state, route, now):
     out = [(k, e) for k, e in (state.get('signals') or {}).items()
            if e['route'] == route and e['dueAt'] <= now and e['ack'] is None and not e['looped']
            and e.get('dispatchCount', 0) < DISPATCH_MAX]
-    out.sort(key=lambda ke: (ke[1]['firstSeen'], ke[0]))
+    out.sort(key=lambda ke: (ke[1]['kind'] != 'decision', ke[1]['firstSeen'], ke[0]))
     return out
 
 
@@ -442,8 +461,8 @@ def decide_fire(standing, pending_count, last_fire, now):
         return 'stuck:cancelled'
     if standing['live']:
         return 'wait'
-    if not standing.get('assignedToCeo', True):
-        return 'stuck:not_assigned_to_ceo'
+    if not standing.get('assignedToCeo', True) and not standing.get('unassigned'):
+        return 'stuck:not_assigned_to_ceo'  # asignada a otro agente o a un usuario; sin asignar se autorrepara al disparar
     if standing.get('hidden'):
         return 'stuck:hidden'
     if standing['status'] not in FIREABLE:
@@ -473,11 +492,10 @@ def update_fire_tracking(fire, standing, now):
         fire['counted'] = True
 
 
-def decisions_unapplied(rows, acks, now):
-    """rows: [(id, identifier, decidedAtEpoch)] de owner_action decididas. Sin `decision_ack` final (acted|noop) tras 30 min."""
-    done = {a.get('decisionId') for a in acks if a.get('type') == 'decision_ack' and a.get('outcome') in ('acted', 'noop')}
-    return [dict(id=r[0], identifier=r[1], at=int(r[2])) for r in rows
-            if r[0] not in done and now - int(r[2]) > DECISION_UNAPPLIED_MIN * 60]
+def decision_unapplied_reason(e, now):
+    """Señal `decision` ya avisada al CEO y aún sin ack-decision final: pasan DECISION_UNAPPLIED_MIN min desde el primer aviso o se agotan los avisos."""
+    fd = e.get('firstDispatchedAt')
+    return bool(e['ack'] is None and fd and (now - fd > DECISION_UNAPPLIED_MIN * 60 or e.get('dispatchCount', 0) >= DISPATCH_MAX))
 
 
 # ---------------------------------------------------------------- vigilancia post-devolución (puro)
@@ -530,9 +548,11 @@ def build_unattended(state, mode, now, config_revs, cfg, config_problem):
     for k in state.get('secretKeys') or []:
         out.append(dict(identifier='config', kind='config', reason='secret_in_adapter_config', sinceAt=mark(f'secret:{k}'),
                         note=f'adapterConfig.env del CEO contiene la clave {k}'))
-    for d in state.get('decisionsUnapplied') or []:
-        out.append(dict(identifier=d['identifier'] or 'decision', kind='decision', reason='decision_unapplied',
-                        sinceAt=iso(d['at']), note=f"Decisión {d['id']} decidida hace más de {DECISION_UNAPPLIED_MIN} min sin ack-decision"))
+    for key, e in (state.get('signals') or {}).items():
+        if e['kind'] == 'decision' and decision_unapplied_reason(e, now):
+            out.append(dict(identifier=e['identifier'] or 'decision', kind='decision', reason='decision_unapplied',
+                            sinceAt=iso(e['firstDispatchedAt']),
+                            note=f"Decisión {e['detail'].get('decisionId')} avisada al CEO hace más de {DECISION_UNAPPLIED_MIN} min sin ack-decision"))
     if config_problem:
         ident = (si.get('unblock') or {}).get('identifier') or 'config'
         out.append(dict(identifier=ident, kind='config', reason='ceo_stuck', sinceAt=mark(f'cfg:{config_problem}'),
@@ -543,7 +563,7 @@ def build_unattended(state, mode, now, config_revs, cfg, config_problem):
             if e['looped']:
                 out.append(dict(identifier=e['identifier'], kind=e['kind'], reason='loop', sinceAt=iso(e['firstSeen']),
                                 note='mismo problema reaparece tras acciones del CEO'))
-            elif (e['ack'] is None and fd and (e.get('dispatchCount', 0) >= DISPATCH_MAX
+            elif (e['kind'] != 'decision' and e['ack'] is None and fd and (e.get('dispatchCount', 0) >= DISPATCH_MAX
                                                 or now - fd > CEO_TIMEOUT_MIN[e['route']] * 60)):
                 out.append(dict(identifier=e['identifier'], kind=e['kind'], reason='ceo_timeout', sinceAt=iso(fd),
                                 note=f"el CEO no atendió la señal tras {e.get('dispatchCount', 0)} avisos"))
@@ -673,15 +693,21 @@ def api(cfg, method, path, body=None):
 
 
 def fire_route(cfg, route, standing, pend, total=None):
-    """Despierta al CEO por la ruta. `pend` = señales que el CEO verá. Devuelve (ok, código del primer fallo)."""
+    """Despierta al CEO por la ruta. `pend` = señales que el CEO verá. Devuelve (ok, código del primer fallo).
+    Tarea permanente sin asignar (un job externo la desasigna al estar `done`): un único PATCH de board
+    reasigna al CEO, la reabre y lleva el comentario de disparo; no hay POST de comentario aparte."""
     code, _ = api(cfg, 'POST', f"/api/agents/{cfg['ceoAgentId']}/runtime-state/reset-session",
                   {'taskKey': standing['identifier']})
     if not 200 <= code < 300:
         return False, code
     idents = ', '.join(e['identifier'] for _, e in pend)
     extra = f' (+{total - len(pend)} más)' if total and total > len(pend) else ''
-    body = {'body': f'Señales pendientes ({route}): {len(pend)} — {idents}{extra}. Ejecuta el playbook.'}
-    code, _ = api(cfg, 'POST', f"/api/issues/{standing['id']}/comments", body)
+    text = f'Señales pendientes ({route}): {len(pend)} — {idents}{extra}. Ejecuta el playbook.'
+    if not standing.get('assignedToCeo', True) and standing.get('unassigned'):
+        code, _ = api(cfg, 'PATCH', f"/api/issues/{standing['id']}",
+                      {'assigneeAgentId': cfg['ceoAgentId'], 'status': 'todo', 'comment': text})
+    else:
+        code, _ = api(cfg, 'POST', f"/api/issues/{standing['id']}/comments", {'body': text})
     return (200 <= code < 300), code
 
 
@@ -689,6 +715,10 @@ def fire_route(cfg, route, standing, pend, total=None):
 def write_status(state, mode, unattended, now):
     pend = {r: len(pending_signals(state, r, now)) for r in ROUTES}
     status = dict(lastTickAt=iso(state['lastTickAt']), mode=mode, pending=pend, unattended=unattended)
+    heals = [t for t in state.get('selfHealAt') or [] if now - t < 86400]
+    if heals:
+        status['notes'] = [dict(kind='self_heal', count=len(heals), lastAt=iso(max(heals)),
+                                note='tarea permanente reasignada al CEO tras desasignarla un job externo')]
     atomic_write(sp('status.json'), status)
     return status
 
@@ -702,11 +732,11 @@ def run_pass(once=False):
     with locked():
         state = load_state()
         acks = read_acks()
-        cands = compute_signals(snap, state, now, cfg)
+        cands = compute_signals(snap, state, now, cfg, acks)
         apply_lifecycle(state, cands, acks, now, mode)
         update_qa_watch(state, snap.get('qaWatch') or {}, now)
         state['secretKeys'] = sorted(k for k in snap.get('ceoEnvKeys') or [] if SECRET_KEY_RE.search(k))
-        state['decisionsUnapplied'] = decisions_unapplied(snap.get('decided') or [], acks, now)
+        # (las decisiones decididas sin ack son señales `decision`: ver compute_signals)
         state['lastTickAt'] = now
         stuck = {}
         mt = auth_mtime()
@@ -732,6 +762,8 @@ def run_pass(once=False):
         return status
     results = [(route, [k for k, _ in pend], fire_route(cfg, route, standing, pend, total))
                for route, standing, pend, total in actions]
+    healed = {route: (not standing.get('assignedToCeo', True) and bool(standing.get('unassigned')))
+              for route, standing, _p, _t in actions}
     if results:
         with locked():
             state = load_state()
@@ -739,6 +771,9 @@ def run_pass(once=False):
                 if ok:
                     state['fireFailures'][route] = 0
                     state['fire'][route] = dict(at=now, noRun=(state['fire'].get(route) or {}).get('noRun', 0), counted=False)
+                    if healed.get(route):
+                        state['selfHealCount'] = state.get('selfHealCount', 0) + 1
+                        state['selfHealAt'] = [t for t in state.get('selfHealAt') or [] if now - t < 86400] + [now]
                     for k in keys:
                         sig = state['signals'].get(k)
                         if sig:
@@ -814,12 +849,18 @@ def cmd_pending(args):
     route = args.route
     limit = args.limit if args.limit is not None else PENDING_LIMIT[route]
     acks = read_acks()
-    pend = pending_signals(st, route, now)
+    final, claimed = decision_ack_sets()
+    pend = [(k, e) for k, e in pending_signals(st, route, now)
+            if not (e['kind'] == 'decision' and e['detail'].get('decisionId') in final)]
     sigs = []
+    caps = effective_caps(cfg, st)
     for k, e in pend[:limit]:
+        detail = dict(e['detail'], previousVerdict=last_verdict(acks, e['issueId']))
+        if e['kind'] == 'decision':
+            rows = decision_rows(cfg, e['detail'].get('decisionId'))
+            detail['decision'] = view_of(cfg, rows[0], final, claimed, caps) if rows else None
         sigs.append(dict(key=k, kind=e['kind'], identifier=e['identifier'], issueId=e['issueId'], project=e['project'],
-                         status=e['status'], title=e['title'], assigneeAgentId=e['assigneeAgentId'],
-                         detail=dict(e['detail'], previousVerdict=last_verdict(acks, e['issueId']))))
+                         status=e['status'], title=e['title'], assigneeAgentId=e['assigneeAgentId'], detail=detail))
     res = dict(mode=st.get('mode'), capabilities=effective_caps(cfg, st), route=route,
                remaining=max(0, len(pend) - limit), signals=sigs)
     if route == 'merge':
@@ -1302,7 +1343,14 @@ def action_problem(action, md, cur):
         return 'patch.status solo puede ser todo o blocked'
     expect = action.get('expect')
     if not isinstance(expect, dict) or 'status' not in expect:
-        return 'la acción no tiene expect.status'
+        # decisiones antiguas sin `expect` (legacy_no_expect): ejecutable si la tarea sigue blocked, con agente y sin run vivo
+        if cur is None:
+            return 'tarea objetivo no encontrada'
+        if cur['live']:
+            return 'run_vivo: la tarea tiene un run o wake vivo; no actúes ni hagas ack (se reintentará en el siguiente run)'
+        if cur['status'] == 'blocked' and cur['assignee']:
+            return None
+        return f"legacy_no_expect: la tarea no está blocked con agente (ahora status={cur['status']}, assignee={cur['assignee'] or 'ninguno'})"
     if cur is None:
         return 'tarea objetivo no encontrada'
     if cur['live']:
@@ -1348,7 +1396,11 @@ def decision_view(row, final, claimed, cur, cap_ok):
     return dict(id=did, status=status, ruleKey=rule, chosenOptionId=chosen or None, originIssueId=origin,
                 originIdentifier=ident, issueId=md.get('issueId'), identifier=md.get('identifier'),
                 signalKey=md.get('signalKey'), head=md.get('head'), action=action, acked=did in final,
-                claimed=did in claimed, executable=reason is None, reason=reason)
+                claimed=did in claimed, executable=reason is None, reason=reason,
+                legacyNoExpect=bool(reason is None and isinstance(action, dict) and rule == 'ceo.owner_action'
+                                    and not (isinstance(action.get('expect'), dict) and 'status' in action['expect'])),
+                legacyReason='legacy_no_expect' if (reason is None and isinstance(action, dict) and rule == 'ceo.owner_action'
+                                                    and not (isinstance(action.get('expect'), dict) and 'status' in action['expect'])) else None)
 
 
 def decision_ack_sets():

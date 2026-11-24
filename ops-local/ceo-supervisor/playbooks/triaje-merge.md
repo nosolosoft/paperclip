@@ -6,16 +6,16 @@ Te ha despertado el detector con un comentario en tu tarea permanente «Supervis
 
 ## 0. Despertar por Decisión
 
-Si `$PAPERCLIP_WAKE_REASON` es `decision_decided` (el payload `{issueId, decisionId, outcome}` viaja en el prompt del wake): empieza con `SUP decision` sin argumento. Para una `ceo.owner_action` sigue la sección 0 de `/home/manu/proyectos/paperclip/ops-local/ceo-supervisor/playbooks/desbloqueo.md` (`claimed` → ejecutar `action.patch` → `acted`/`noop`; si `executable` es `false`, no hacer nada; respeta `capabilities.decisionApply`). Para una `ceo.merge_approval` (`ruleKey` en el listado):
+Las decisiones del propietario decididas sin `ack-decision` final llegan como señales `kind: "decision"` en `SUP pending --route merge` (`ceo.merge_approval`, primero en la lista, con `detail.decision` = vista completa) y en `--route unblock` (`ceo.owner_action`). No dependas del wake `decision_decided` (puede llegar `skipped`). Trátalas **antes** que cualquier otra señal. Para una `ceo.owner_action` sigue la sección 0 de `/home/manu/proyectos/paperclip/ops-local/ceo-supervisor/playbooks/desbloqueo.md` (`claimed` → ejecutar `action.patch` → `acted`/`noop`; si `executable` es `false`: comentario con el motivo en la tarea, `ceo.owner_action` solo si el propietario debe rehacer la elección, y `noop`; respeta `capabilities.decisionApply`). Para una `ceo.merge_approval` (`detail.decision.ruleKey`):
 
 - `chosenOptionId` = `merge` y `executable` = `true`: `SUP ack-decision <id> --outcome claimed`; luego `SUP merge <NSS-n> --head <head de la decisión> --approved-decision <id>` (los códigos 0/6/4/5 de la sección 4, paso 5, y nunca `gh pr merge` tú). Con 0 o 6: Decisión `ceo.merged` (sección 9) y `SUP ack-decision <id> --outcome acted`. Con `4` (guarda no cumplida: CI rojo, head cambiado, conflicto, caducada…) o `5`: comenta en la tarea por qué no se mergeó, crea `ceo.owner_action` con la explicación (solo `self`/`skip`) y `SUP ack-decision <id> --outcome noop --note "<motivo>"`. Con `4` y `retry: true` en la salida: igual, el propietario decide si reintenta.
-- `hold`, descartada o caducada, o `executable` = `false`: `SUP ack-decision <id> --outcome noop` (si no está ya registrada) y nada más.
+- `hold`, descartada o caducada, o `executable` = `false`: comenta en la tarea el motivo, crea `ceo.owner_action` solo si el propietario debe rehacer la elección, y `SUP ack-decision <id> --outcome noop --note "<reason>"` (si no está ya registrada). No uses `SUP ack` con la clave `decision:<id>`: la señal se cierra con `ack-decision`.
 
 Después continúa con la sección 1.
 
 ## 1. Inicio
 
-1. Ejecuta `SUP pending --route merge`.
+1. Ejecuta `SUP pending --route merge`. Las señales `decision` (primero) se tratan antes que las demás, según la sección 0.
 2. Lee `mode`. Con `"observe"`: `PATCH` de tu tarea propia a `done` («modo observe») y termina.
 3. Si el comando sale con código 3 (`detector parado`): comenta eso en tu tarea propia, ciérrala a `done` y termina.
    Código de salida 2 de `ack` sobre una señal en la que ya actuaste: es normal (el detector la cerró mientras actuabas). No reintentes ni escales por ello.

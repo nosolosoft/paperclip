@@ -26,7 +26,7 @@ class Sim:
         self.acks = acks or []
 
     def tick(self, sn, t, mode=None):
-        c = s.compute_signals(sn, self.state, t, CFG)
+        c = s.compute_signals(sn, self.state, t, CFG, self.acks)
         s.apply_lifecycle(self.state, c, self.acks, t, mode or self.mode)
         return self
 
@@ -189,6 +189,45 @@ class Fire(unittest.TestCase):
         self.assertEqual(s.decide_fire(self.standing(hidden=True), 1, None, now), 'stuck:hidden')
         self.assertEqual(s.decide_fire(self.standing(status='in_review'), 1, None, now), 'stuck:status_in_review')
         self.assertEqual(s.decide_fire(self.standing(status='backlog'), 1, None, now), 'stuck:status_backlog')
+
+    def test_self_heal_unassigned_standing(self):
+        now = 10 * 86400 + 3600.0
+        un = self.standing(assignedToCeo=False, unassigned=True)
+        self.assertEqual(s.decide_fire(un, 1, None, now), 'fire')
+        self.assertEqual(s.decide_fire(dict(un, hidden=True), 1, None, now), 'stuck:hidden')
+        self.assertEqual(s.decide_fire(dict(un, status='cancelled'), 1, None, now), 'stuck:cancelled')
+        self.assertEqual(s.decide_fire(self.standing(assignedToCeo=False, unassigned=False), 1, None, now),
+                         'stuck:not_assigned_to_ceo')
+        calls = []
+        orig = s.api
+        s.api = lambda cfg, m, p, b=None: (calls.append((m, p, b)) or (200, {}))
+        try:
+            cfg = dict(ceoAgentId='ceo')
+            pend = [('k', dict(identifier='NSS-5'))]
+            self.assertEqual(s.fire_route(cfg, 'unblock', dict(un, id='s1'), pend), (True, 200))
+            self.assertEqual([c[0] for c in calls], ['POST', 'PATCH'])
+            self.assertEqual(calls[1][1], '/api/issues/s1')
+            self.assertEqual({k: calls[1][2][k] for k in ('assigneeAgentId', 'status')}, dict(assigneeAgentId='ceo', status='todo'))
+            self.assertIn('NSS-5', calls[1][2]['comment'])
+            calls.clear()
+            s.fire_route(cfg, 'unblock', dict(self.standing(assignedToCeo=True), id='s1'), pend)
+            self.assertEqual([c[1].endswith('/comments') for c in calls[1:]], [True])
+        finally:
+            s.api = orig
+
+    def test_self_heal_note_in_status(self):
+        import tempfile, os
+        d = tempfile.mkdtemp()
+        os.environ['CEO_SUPERVISOR_STATE_DIR'] = d
+        try:
+            st = s.empty_state()
+            st['lastTickAt'] = 1000.0
+            st['selfHealAt'] = [900.0, 1000.0 - 90000]
+            status = s.write_status(st, 'act', [], 1000.0)
+            self.assertEqual(status['notes'][0]['count'], 1)
+            self.assertNotIn('notes', s.write_status(dict(st, selfHealAt=[]), 'act', [], 1000.0))
+        finally:
+            os.environ.pop('CEO_SUPERVISOR_STATE_DIR', None)
 
 
 class NewBehaviour(unittest.TestCase):
@@ -789,10 +828,65 @@ class BoardCmdTests(unittest.TestCase):
         self.json.dump(self.cfg, open(__import__('os').environ['CEO_SUPERVISOR_CONFIG'], 'w'))
         self.assertFalse(view()['executable'])
 
+    def test_decision_signal_lifecycle_and_routing(self):
+        dec = [('d1', 'NSS-1', int(T0), 'ceo.owner_action', 'i1'), ('d2', 'NSS-2', int(T0), 'ceo.merge_approval', 'i1')]
+        sn = snap(issue())
+        sn['decided'] = dec
+        sim = Sim(mode='act').tick(sn, T0)
+        self.assertIn('decision:d1', sim.pending('unblock', T0))
+        self.assertIn('decision:d2', sim.pending('merge', T0))
+        self.assertNotIn('decision:d2', sim.pending('unblock', T0))
+        sim.acks.append(dict(type='decision_ack', decisionId='d1', outcome='claimed'))
+        sim.tick(sn, T0 + 60)
+        self.assertIn('decision:d1', sim.pending('unblock', T0 + 60))
+        sim.acks.append(dict(type='decision_ack', decisionId='d1', outcome='acted'))
+        sim.tick(sn, T0 + 120)
+        self.assertNotIn('decision:d1', sim.state['signals'])
+        self.assertIn('decision:d2', sim.state['signals'])
+
+    def test_pending_lists_decision_first_with_view(self):
+        st = s.empty_state()
+        st['mode'] = 'act'
+        st['lastTickAt'] = s.time.time()
+        base = dict(route='unblock', issueId=self.XID, identifier='NSS-1', project='P', status='blocked', title='t',
+                    assigneeAgentId='a', ack=None, looped=False, dueAt=0, firstDispatchedAt=None, dispatchCount=0)
+        st['signals']['stall:x'] = dict(base, kind='stall', firstSeen=1.0, detail=dict(heads=[]))
+        st['signals'][f'decision:{self.DID}'] = dict(base, kind='decision', firstSeen=2.0, detail=dict(decisionId=self.DID))
+        s.save_state(st)
+        rc, o = self.call('pending', '--route', 'unblock')
+        sigs = self.json.loads(o)['signals']
+        self.assertEqual([x['kind'] for x in sigs], ['decision', 'stall'])
+        v = sigs[0]['detail']['decision']
+        self.assertTrue(v['executable'])
+        self.assertEqual(v['chosenOptionId'], 'apply')
+        self.assertEqual(self.call('ack-decision', self.DID, '--outcome', 'acted')[0], 0)
+        sigs = self.json.loads(self.call('pending', '--route', 'unblock')[1])['signals']
+        self.assertEqual([x['kind'] for x in sigs], ['stall'])
+
+    def test_legacy_no_expect_executable_rule(self):
+        md = self.json.loads(self.dec_rows[0][5])
+        del md['actions']['apply']['expect']
+        self.dec_rows[0][5] = self.json.dumps(md)
+        view = lambda: self.json.loads(self.call('decision', self.DID)[1])
+        self.cur = ['blocked', ENG, 'f']
+        v = view()
+        self.assertTrue(v['executable'])
+        self.assertEqual(v['legacyReason'], 'legacy_no_expect')
+        self.cur = ['blocked', '', 'f']  # sin agente
+        self.assertFalse(view()['executable'])
+        self.cur = ['todo', ENG, 'f']
+        self.assertFalse(view()['executable'])
+        self.cur = ['blocked', ENG, 't']  # run vivo
+        self.assertIn('run_vivo', view()['reason'])
+
     def test_decisions_unapplied_and_return_stuck(self):
-        rows = [('d1', 'NSS-1', 1000), ('d2', 'NSS-2', 1000), ('d3', 'NSS-3', 2500)]
-        acks = [dict(type='decision_ack', decisionId='d2', outcome='acted'), dict(type='decision_ack', decisionId='d3', outcome='claimed')]
-        self.assertEqual([d['id'] for d in s.decisions_unapplied(rows, acks, 3000)], ['d1'])
+        st = s.empty_state()
+        st['signals']['decision:d1'] = dict(kind='decision', route='unblock', issueId='x', identifier='NSS-1', ack=None, looped=False,
+                                            firstSeen=1000.0, dueAt=1000.0, firstDispatchedAt=1000.0, dispatchCount=1,
+                                            detail=dict(decisionId='d1'))
+        self.assertEqual(s.build_unattended(st, 'act', 1000.0 + 29 * 60, 0, {}, None), [])
+        un = s.build_unattended(st, 'act', 1000.0 + 31 * 60, 0, {}, None)
+        self.assertEqual([(u['identifier'], u['reason']) for u in un], [('NSS-1', 'decision_unapplied')])
         st = s.empty_state()
         st['qaWatch']['i1'] = dict(identifier='NSS-9', head='a' * 40, returnedAt=1000.0, inReviewAt=None, missing=False)
         s.update_qa_watch(st, {'i1': dict(status='blocked', ok=False, verdict='pass', fpr=False)}, 2000.0)

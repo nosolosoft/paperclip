@@ -726,6 +726,19 @@ def write_status(state, mode, unattended, now):
     return status
 
 
+def cancel_closed_task_decisions(cfg):
+    """Cancela las Decisiones abiertas del CEO cuya tarea (`metadata.issueId`) ya está `done`/`cancelled`:
+    quedaron obsoletas y no deben seguir pidiendo acción al propietario. No usa `origin_issue_id`: las
+    tareas permanentes NSS-1000/999 están `done` entre runs y son el origen de casi todas."""
+    rows = q(f"""select d.id::text, coalesce(i.identifier,'') from decisions d
+                 join issues i on i.id::text = d.metadata->>'issueId'
+                 where d.company_id='{cfg['companyId']}' and d.status='open' and d.origin_agent_id='{cfg['ceoAgentId']}'
+                   and i.status in {CLOSED}""")
+    for did, ident in rows:
+        code, _ = api(cfg, 'POST', f'/api/decisions/{did}/cancel', {})
+        log(f'decisión {did} de {ident} (cerrada) cancelada: {code}')
+
+
 def run_pass(once=False):
     cfg = load_config()
     snap = snapshot(cfg, load_state().get('qaWatch') or {})
@@ -741,6 +754,8 @@ def run_pass(once=False):
         state['secretKeys'] = sorted(k for k in snap.get('ceoEnvKeys') or [] if SECRET_KEY_RE.search(k))
         # (las decisiones decididas sin ack son señales `decision`: ver compute_signals)
         state['lastTickAt'] = now
+        if mode == 'act':
+            cancel_closed_task_decisions(cfg)
         stuck = {}
         mt = auth_mtime()
         if state.get('tokenExpiredMtime') is not None and state['tokenExpiredMtime'] != mt:

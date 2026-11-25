@@ -14,12 +14,15 @@ Credencial: solo `Authorization: Bearer $PAPERCLIP_API_KEY` y `X-Paperclip-Run-I
 ## 1. Inicio
 
 1. `python3 $IQA status --project <P>`. Devuelve `batch.heads` (`{"<repo>": "<sha>"}`), `batch.repos[<repo>].items` (PRs con su NSS y commits directos), `batch.reviewedHeads` y `batch.newItems` (si el lote se amplió). **Fija `batch.heads` en este momento:** es lo que revisas y lo que pondrás en `metadata.heads`, aunque entren merges nuevos durante el run.
-2. Limpia restos de runs anteriores:
+2. Si te despertaron para revisar el lote (no solo para levantar el preview), parte de un preview limpio:
    - `opptests-qa-preview list`: los runs activos del NSS de este lote → `opptests-qa-preview down <runId>`.
    - Procesos con cwd en `~/pt-scratch/iqa-*` → mátalos; después `git -C /home/manu/proyectos/www/path_times worktree remove --force <ruta>`.
+   - Borra `~/.local/state/paperclip-iqa/previews/<P>.json`.
 3. Si te despertó un comentario `[detector] Lote ampliado` o `[detector] Lote reabierto tras descarte`: lee el documento `informe` de la tarea y revisa **solo** `newItems` y sus interacciones con lo ya revisado.
 4. Si te despertó `[detector] Continúa el lote`: lee el documento `informe` y sigue por los ítems sin revisar.
 5. Si el último comentario del propietario describe fallos: ve a la sección 11.
+6. Si el último comentario del propietario pide el preview (caducado o apagado): levántalo de nuevo con los heads de `batch.reviewedHeads` (sección 5), deja la sección 5b y comenta en la tarea las URLs. Sin Decisión nueva; tarea a `done`.
+7. Si el último comentario del propietario pide revisar el lote otra vez: repite desde 1.2 sobre los mismos heads y publica una Decisión nueva (la sección 9 cancela la anterior).
 
 ## 2. Tope por run: 8 PRs
 
@@ -51,33 +54,46 @@ Cruza los `files` de todas las PRs del lote: mismos ficheros, mismas rutas de la
 Siempre sobre los heads fijados en 1.1, nunca sobre producción.
 
 **Opptests**
-1. `opptests-qa-preview up <NSS del lote> --backend-sha <head backend> --frontend-sha <head frontend> --profile web --replace`. Si un repo no está en `batch.heads`, usa su SHA de producción (`status.prod` de `iqa.py status`).
-2. Espera a que `opptests-qa-preview status <runId>` dé `verified: true`.
-3. Al terminar, `opptests-qa-preview down <runId>` siempre, también si fallas.
+1. `env -u PAPERCLIP_AGENT_ID opptests-qa-preview up <NSS del lote> --backend-sha <head backend> --frontend-sha <head frontend> --profile web --replace`. Si un repo no está en `batch.heads`, usa su SHA de producción (`status.prod` de `iqa.py status`). Sin `PAPERCLIP_AGENT_ID` el run queda como `manual` y el `gc` del QA por PR no lo apaga al cerrar la tarea; solo lo apaga a las 24 h sin uso.
+2. Espera a que `opptests-qa-preview status <runId>` dé `verified: true`. Las URLs (`frontendUrl`, `backendUrl`) son del PC (`127.0.0.1`): el propietario las abre desde su escritorio.
+3. Comandos de backend en el stack del preview (BD propia, claves Stripe **TEST**): `opptests-qa-preview exec <runId> python manage.py …`. Frontend: `opptests-qa-preview fe <runId> …`.
 
 **Periklos**
 1. `git -C /home/manu/proyectos/www/path_times fetch -q origin`, después `git -C /home/manu/proyectos/www/path_times worktree add --detach ~/pt-scratch/iqa-<NSS> <head>`.
 2. Con cwd en el worktree: `npm ci`, después `npm run build`.
-3. Arranca la app en un puerto libre 3600–4099 con las variables de `/home/manu/.omp/agent/managed-skills/pathtimes-qa-pr-ui-in-managed-chromium/SKILL.md` (`TILES_PROVIDER=openfreemap`, `CSP_MODE=enforce`, `GH_ON_DEMAND=0`, datasets por ruta absoluta), contra GraphHopper `127.0.0.1:8989`. Guarda el PID.
+3. Arranca la app en un puerto libre 3600–4099 con las variables de `/home/manu/.omp/agent/managed-skills/pathtimes-qa-pr-ui-in-managed-chromium/SKILL.md` (`TILES_PROVIDER=openfreemap`, `CSP_MODE=enforce`, `GH_ON_DEMAND=0`, datasets por ruta absoluta), contra GraphHopper `127.0.0.1:8989`, desacoplada de tu run (`setsid nohup … &`) para que siga viva al terminar. Guarda el PID.
 4. Nunca toques el puerto 3456 ni reinicies GraphHopper (8989).
-5. Al terminar: mata el PID guardado y `git -C /home/manu/proyectos/www/path_times worktree remove --force ~/pt-scratch/iqa-<NSS>`.
+
+### 5b. Preview para el propietario
+
+Si hay algún punto `prueba_previa` (sección 6), **no apagues el preview**: el propietario prueba sobre él antes de desplegar. Escribe `~/.local/state/paperclip-iqa/previews/<P>.json`:
+- Opptests: `{"kind": "opptests", "runId": "<runId>", "frontendUrl": "…", "backendUrl": "…", "heads": {…}}`
+- Periklos: `{"kind": "periklos", "pid": <pid>, "worktree": "/home/manu/pt-scratch/iqa-<NSS>", "url": "http://127.0.0.1:<puerto>", "heads": {…}}`
+
+El detector lo apaga cuando el lote se despliega o se descarta; en una ampliación lo sustituyes tú (1.2). Si no hay puntos `prueba_previa`, apágalo al terminar (Opptests: `opptests-qa-preview down <runId>`; Periklos: mata el PID y `git -C /home/manu/proyectos/www/path_times worktree remove --force <worktree>`) y no escribas el fichero.
 
 Si el preview no arranca en 2 intentos: veredicto `NO_VERIFICADO` con la causa. No improvises otro stack.
 
 ## 6. Verificación con navegador
 
-Abre el preview en un navegador aislado (pestaña gestionada propia). Sube las capturas con `skills/paperclip/scripts/paperclip-upload-artifact.sh` (en `/home/manu/proyectos/paperclip`). Clasifica cada punto:
+Abre el preview en un navegador aislado (pestaña gestionada propia). Sube las capturas con `skills/paperclip/scripts/paperclip-upload-artifact.sh` (en `/home/manu/proyectos/paperclip`).
 
-- `verificado`: lo has comprobado en el preview, con evidencia (captura, petición, salida).
-- `prueba_propietario`: con pasos numerados, URL y resultado esperado. **Siempre** van aquí:
+**Regla:** todo lo que se pueda probar antes de desplegar se prueba antes: primero tú, después el propietario sobre el preview. Solo se aplaza al despliegue lo que necesita producción. Nunca pongas una URL de producción (`opptests.com`, `periklos.com`) en un paso previo al despliegue.
+
+Clasifica cada punto:
+
+- `verificado`: lo has comprobado tú en el preview, con evidencia (captura, petición, salida). Antes de pasar un punto al propietario, intenta verificarlo tú:
+  - comandos de gestión (p. ej. `setup_stripe_products --sync-existing --dry-run`) con `opptests-qa-preview exec` contra la BD y las claves TEST del preview;
+  - analítica (GA4 y similares): comprueba el evento en el preview por `dataLayer`/peticiones de red (nombre, parámetros, sin datos personales, sin duplicados al recargar);
+  - móvil: viewport móvil emulado (390×844 y 360×740, táctil) con capturas;
+  - tests del repo afectados, ejecutados en el preview (`exec`/`fe`).
+- `cubierto_ci`: tests o build en verde en la CI del head. Si `status.pending.ci` del repo es `none` o `pending`, **lánzala tú**, nunca preguntes al propietario: comprueba que la rama sigue en el head del lote (`gh api repos/<repo>/commits/<rama> --jq .sha`), `gh workflow run <workflow> -R <repo> --ref <rama>` (backend `backend-ci.yml`, frontend `frontend-ci.yml`, Periklos `ci.yml`) y espera con `gh run list -R <repo> --workflow <workflow> --branch <rama> --json headSha,status,conclusion` hasta 25 min. Verde sobre el head → `cubierto_ci`. Rojo → fallo (sección 7). Si no termina a tiempo o la rama ya se movió: dilo en el informe y deja como `verificado` lo que pasaste en el preview; no es un punto para el propietario.
+- `prueba_previa`: necesita al propietario pero se puede probar **antes** de desplegar, sobre el preview (sección 5b). Pasos numerados con la URL del preview y resultado esperado. Van aquí, salvo que lo hayas verificado tú por completo:
   - auth: registro, login, recuperación de contraseña;
-  - pagos y suscripciones (Stripe);
-  - textos legales;
-  - emails reales;
-  - datos de cuentas reales;
-  - móvil físico;
-  - lo que el preview no pueda reproducir.
-- `cubierto_ci`: tests o build ya en verde en la CI del head (`status.pending.ci` de `iqa.py status`: `green` o `green_inherited`). Si la CI del repo es `none` o `pending`, ningún punto va aquí: va a `prueba_propietario` como «CI no ejecutada sobre <head7>».
+  - pagos y suscripciones con Stripe TEST;
+  - textos legales (lectura del propietario);
+  - flujos visuales que requieran criterio del propietario.
+- `tras_despliegue`: **solo** lo que necesita producción y no puede reproducirse en el preview: Stripe live, la propiedad GA4 real, emails reales a buzones reales, datos de cuentas reales, móvil físico contra el dominio público. Cada punto dice por qué no puede hacerse antes y qué ya se verificó en el preview. Es una comprobación al desplegar, no una prueba previa.
 
 ## 7. Fallo reproducido dos veces
 
@@ -97,7 +113,8 @@ Abre el preview en un navegador aislado (pestaña gestionada propia). Sube las c
 - heads revisados (`<repo>@<sha>`);
 - tabla `ítem | NSS | punto | clasificación | evidencia`;
 - interacciones detectadas y su resultado;
-- lista final numerada para el propietario (solo `prueba_propietario`);
+- lista numerada «Antes de desplegar» (solo `prueba_previa`) y lista «Al desplegar» (solo `tras_despliegue`);
+- preview para el propietario: URLs y cuándo se apaga (sección 5b);
 - tareas de regresión creadas.
 
 En una ampliación, conserva lo anterior y añade lo nuevo en una sección «Ampliación <fecha>».
@@ -108,30 +125,30 @@ En una ampliación, conserva lo anterior y añade lo nuevo en una sección «Amp
 2. Veredicto:
    - `ROJO`: algún fallo reproducido.
    - `NO_VERIFICADO`: el preview no arrancó o no pudiste verificar algo esencial.
-   - `PRUEBA`: hay al menos un punto `prueba_propietario`.
-   - `LISTO`: todo verificado o cubierto por CI.
+   - `PRUEBA`: hay al menos un punto `prueba_previa`.
+   - `LISTO`: todo verificado o cubierto por CI. Los puntos `tras_despliegue` no cambian el veredicto.
 3. `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/decisions` con exactamente estas claves:
 
 ```json
 {"title": "<Proyecto>: <título del veredicto> — <n> cambios (<repo corto> <head7>[, …])",
- "body": "<resumen; si PRUEBA, la lista numerada con pasos, URL y resultado esperado; tareas de regresión creadas; «Detalle: documento informe de <NSS del lote>»; heads revisados; «Si encuentras fallos al probar, escríbelos como comentario en <NSS del lote>.»>",
+ "body": "<resumen; preview para el propietario (URLs, se apaga al desplegar o descartar); «Antes de desplegar»: lista numerada de `prueba_previa` con pasos, URL del preview y resultado esperado; «Al desplegar»: lista de `tras_despliegue` con el motivo; tareas de regresión creadas; «Detalle: documento informe de <NSS del lote>»; heads revisados; «Si encuentras fallos al probar, escríbelos como comentario en <NSS del lote>.»>",
  "ruleKey": "iqa.batch_verdict",
  "idempotencyKey": "iqa.batch_verdict:<issueId>:<repo@sha separados por coma, ordenados por repo>",
  "expiresAt": "<ahora + 30 días, ISO>",
  "continuationPolicy": "none",
  "metadata": {"issueId": "<id del lote>", "identifier": "<NSS del lote>", "project": "<P>",
-              "heads": {"<repo>": "<sha de 40>"}, "verdict": "LISTO|PRUEBA|ROJO|NO_VERIFICADO", "ownerTests": 0},
+              "heads": {"<repo>": "<sha de 40>"}, "verdict": "LISTO|PRUEBA|ROJO|NO_VERIFICADO", "ownerTests": 0, "afterDeployChecks": 0},
  "options": [
   {"id": "ok", "label": "<etiqueta según veredicto>", "style": "primary", "effects": []},
   {"id": "discard", "label": "Descartar este lote", "style": "default", "effects": []}]}
 ```
 
-`metadata.heads` debe ser **exactamente** `batch.heads` de 1.1 (mismas claves, SHA completos): el detector compara ese objeto. `ownerTests` = número de puntos `prueba_propietario`.
+`metadata.heads` debe ser **exactamente** `batch.heads` de 1.1 (mismas claves, SHA completos): el detector compara ese objeto. `ownerTests` = número de puntos `prueba_previa`; `afterDeployChecks` = número de puntos `tras_despliegue`.
 
 |Veredicto|Título|Etiqueta de `ok`|
 |---|---|---|
-|`LISTO`|listo para desplegar, nada que probar|Enterado|
-|`PRUEBA`|prueba <n> cosas antes de desplegar|Probado, todo bien|
+|`LISTO`|listo para desplegar, nada que probar antes (+ «<m> comprobaciones al desplegar» si hay `tras_despliegue`)|Enterado|
+|`PRUEBA`|prueba <n> cosas en el preview antes de desplegar|Probado, todo bien|
 |`ROJO`|regresión en el lote, no desplegar|Enterado|
 |`NO_VERIFICADO`|no se pudo verificar el lote|Enterado|
 
@@ -139,7 +156,7 @@ Respuestas: 201 creada; 409 por reutilizar `idempotencyKey` con otro contenido (
 
 ## 10. Cierre
 
-1. `down` del preview o limpieza del worktree (sección 5). Comprueba que no queda ningún proceso con cwd en `~/pt-scratch/iqa-*`.
+1. Preview: si hay puntos `prueba_previa`, déjalo levantado y escribe el fichero de la sección 5b; si no, apágalo. Comprueba que no queda ningún proceso tuyo con cwd en `~/pt-scratch/iqa-*` salvo el del fichero.
 2. `PATCH $PAPERCLIP_API_URL/api/issues/<id del lote>` con `{"status": "done", "comment": "<veredicto; n verificados; n para el propietario; tareas creadas; enlace a la Decisión>"}`.
 
 ## 11. Fallos del propietario

@@ -24,6 +24,9 @@ from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from supervisor import ACTIVE_RUN, PENDING_WAKE, SHA_RE, UUID_RE, api, atomic_write, iso, q  # noqa: E402
 
+PREVIEW_BIN = os.path.expanduser('~/.local/bin/opptests-qa-preview')
+SCRATCH = os.path.expanduser('~/pt-scratch')
+PATH_TIMES = '/home/manu/proyectos/www/path_times'
 GIT_FETCH_SEC = 60
 GIT_CLONE_SEC = 600
 SSH_SEC = 15
@@ -580,6 +583,7 @@ def apply_action(cfg, name, batch, action, reason, obs, project_obs, now, state)
                 cancel_decision(cfg, d['id'])
         if iss.get('status') not in ('done', 'cancelled') and not iss.get('live'):
             patch_issue(cfg, iid, {'status': 'done'})
+        teardown_preview(name)
         return None
     if action == 'discarded':
         did = reason.split(':', 1)[1] if reason.startswith('decision:') else None
@@ -592,6 +596,7 @@ def apply_action(cfg, name, batch, action, reason, obs, project_obs, now, state)
         batch['discardedHeads'] = dict(dec['heads']) if dec else batch_heads(batch)
         batch['closedDecisions'] = (batch.get('closedDecisions') or []) + ([did] if did else [])
         batch['phase'] = 'discarded'
+        teardown_preview(name)
         return batch
     if action == 'invalidate':
         cancel_decision(cfg, reason)
@@ -631,6 +636,42 @@ def apply_action(cfg, name, batch, action, reason, obs, project_obs, now, state)
                      reviewedKeys=[item_key(it) for v in batch['repos'].values() for it in v['items']])
         return batch
     return batch
+
+
+def teardown_preview(name):
+    """Apaga el preview que el agente dejó levantado para el propietario (playbook 5b). Solo actúa sobre
+    lo que describe `previews/<name>.json`: un run de `opptests-qa-preview` o un PID cuyo cwd está en
+    `~/pt-scratch/iqa-*`. Nunca lanza excepción: un fallo se registra y el fichero se conserva."""
+    path = sp(os.path.join('previews', f'{name}.json'))
+    try:
+        with open(path) as f:
+            pv = json.load(f)
+    except FileNotFoundError:
+        return
+    except ValueError:
+        log(f'{name}: preview: fichero inválido')
+        return
+    ok = True
+    if pv.get('kind') == 'opptests' and re.fullmatch(r'[\w-]+', str(pv.get('runId') or '')):
+        rc, _, err = run([PREVIEW_BIN, 'down', pv['runId']], 600)
+        ok = rc == 0 or 'already' in err
+    elif pv.get('kind') == 'periklos':
+        wt = os.path.realpath(str(pv.get('worktree') or ''))
+        if not re.fullmatch(re.escape(SCRATCH) + r'/iqa-[\w-]+', wt):
+            log(f'{name}: preview: worktree fuera de {SCRATCH}: {wt}')
+            return
+        pid = int(pv.get('pid') or 0)
+        try:
+            if pid and os.path.realpath(os.readlink(f'/proc/{pid}/cwd')).startswith(wt):
+                os.killpg(os.getpgid(pid), 15)
+        except (OSError, ValueError):
+            pass
+        if os.path.isdir(wt):
+            rc, _, err = run(['git', '-C', PATH_TIMES, 'worktree', 'remove', '--force', wt], 120)
+            ok = rc == 0
+    if ok:
+        os.remove(path)
+    log(f'{name}: preview {"apagado" if ok else "NO apagado"}')
 
 
 def save(state):

@@ -311,7 +311,12 @@ def read_issue(cfg, batch):
     progress = bool(q(f"""select 1 from issue_comments where issue_id='{iid}' and deleted_at is null
                           and author_agent_id='{agent}' and body like {sql_str(PROGRESS_PREFIX + '%')}
                           and created_at > to_timestamp({woke}) limit 1"""))
-    since = float(batch.get('lastOwnerCommentAt') or batch.get('createdAt') or 0)
+    # Un comentario anterior al último run del agente en la tarea ya lo vio ese run (un comentario del
+    # propietario despierta por sí solo al assignee): solo cuentan los posteriores.
+    last_start = q(f"""select coalesce(extract(epoch from max(created_at)), 0) from heartbeat_runs
+                       where company_id='{co}' and agent_id='{agent}'
+                       and coalesce(issue_id::text, context_snapshot->>'issueId')='{iid}'""")
+    since = max(float(batch.get('lastOwnerCommentAt') or batch.get('createdAt') or 0), float(last_start[0][0]))
     owner = q(f"""select id::text, extract(epoch from created_at) from issue_comments where issue_id='{iid}'
                   and deleted_at is null and author_user_id={sql_str(cfg['ownerUserId'])} and author_agent_id is null
                   and body not like {sql_str(DETECTOR_PREFIX + '%')} and created_at > to_timestamp({since})

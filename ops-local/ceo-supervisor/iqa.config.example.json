@@ -1,0 +1,50 @@
+{
+ "enabled": false,
+ "apiBase": "http://127.0.0.1:3100",
+ "companyId": "22889fc5-fcd0-4953-9c70-0a489d756b85",
+ "ownerUserId": "M5aAENtq5j1dgeOk0dSHI5RkUrzpiEJ9",
+ "agentId": null,
+ "minItems": 3,
+ "maxAgeHours": 24,
+ "settleMin": 30,
+ "ciStuckMin": 60,
+ "minExtendIntervalMin": 120,
+ "projects": {
+  "Opptests": {
+   "projectId": "c3df15c9-cbed-49d8-be65-cb86c10ad589",
+   "repos": [
+    {
+     "repo": "nosolosoft/opptests-backend",
+     "mirror": "/home/manu/.cache/paperclip-iqa/mirrors/opptests-backend.git",
+     "branch": "develop",
+     "prod": {
+      "http": "https://api.opptests.com/api/version/",
+      "jsonKey": "sha",
+      "staleKey": "stale_code"
+     }
+    },
+    {
+     "repo": "nosolosoft/opptests-web-frontend",
+     "mirror": "/home/manu/.cache/paperclip-iqa/mirrors/opptests-web-frontend.git",
+     "branch": "develop",
+     "prod": {
+      "ssh": "git -C /var/www/opptests/opptests-web-frontend rev-parse HEAD"
+     }
+    }
+   ]
+  },
+  "Periklos": {
+   "projectId": "2f89e115-d258-4529-ad40-391a01d5bc33",
+   "repos": [
+    {
+     "repo": "nosolosoft/pathtime",
+     "mirror": "/home/manu/.cache/paperclip-iqa/mirrors/pathtime.git",
+     "branch": "main",
+     "prod": {
+      "ssh": "git -C /home/manu/pathtimes/app rev-parse HEAD"
+     }
+    }
+   ]
+  }
+ }
+}

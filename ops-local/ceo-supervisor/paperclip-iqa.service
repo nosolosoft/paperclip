@@ -1,0 +1,11 @@
+[Unit]
+Description=Paperclip integration-QA batch detector (one pass)
+After=paperclip.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=540
+WorkingDirectory=/home/manu/proyectos/paperclip/ops-local/ceo-supervisor
+Environment=HOME=/home/manu
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -u iqa.py pass

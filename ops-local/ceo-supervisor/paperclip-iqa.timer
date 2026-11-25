@@ -1,0 +1,9 @@
+[Unit]
+Description=Paperclip integration-QA batch detector every 10 min
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

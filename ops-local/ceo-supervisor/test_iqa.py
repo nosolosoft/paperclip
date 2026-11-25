@@ -67,6 +67,13 @@ class CiInheritance(unittest.TestCase):
         red = [{'name': 'Tests', 'status': 'completed', 'conclusion': 'failure'}]
         self.assertEqual(iqa.ci_for_head(R, A1, [A2], {}, fetch=lambda r, s: red if s == A2 else []), ('red', ['Tests']))
 
+    def test_rerun_turns_red_green(self):
+        cache = {}
+        red = [{'id': 1, 'name': 'Cobertura', 'status': 'completed', 'conclusion': 'failure'}]
+        self.assertEqual(iqa.ci_of(R, A1, cache, fetch=lambda r, s: red), ('red', ['Cobertura']))
+        rerun = red + [{'id': 2, 'name': 'Cobertura', 'status': 'completed', 'conclusion': 'success'}]
+        self.assertEqual(iqa.ci_of(R, A1, cache, fetch=lambda r, s: rerun), ('green', []))
+
     def test_cache_only_final(self):
         cache = {}
         iqa.ci_of(R, A1, cache, fetch=lambda r, s: [{'name': 'x', 'status': 'in_progress', 'conclusion': None}])

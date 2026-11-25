@@ -192,6 +192,16 @@ def read_prod(spec, prev):
     return sha, None
 
 
+def latest_per_name(checks):
+    """Un re-run deja el intento fallido en la lista: vale el último de cada check (mayor `id`)."""
+    last = {}
+    for c in checks:
+        name = c.get('name')
+        if name not in last or (c.get('id') or 0) > (last[name].get('id') or 0):
+            last[name] = c
+    return list(last.values())
+
+
 def classify_checks(checks):
     if not checks:
         return 'none'
@@ -205,7 +215,7 @@ def classify_checks(checks):
 
 def fetch_checks(repo, sha):
     rc, out, err = run(['gh', 'api', f'repos/{repo}/commits/{sha}/check-runs?per_page=100',
-                        '--jq', '[.check_runs[] | {name, status, conclusion}]'], GH_SEC)
+                        '--jq', '[.check_runs[] | {id, name, status, conclusion}]'], GH_SEC)
     if rc != 0:
         raise ObsError('ci', f'gh check-runs {sha[:7]}: {err[:200]}')
     try:
@@ -215,14 +225,16 @@ def fetch_checks(repo, sha):
 
 
 def ci_of(repo, sha, cache, fetch=fetch_checks):
-    """(resultado, checks en rojo). Los resultados finales (green/red) se cachean por SHA."""
-    if sha in cache:
-        return cache[sha]['ci'], cache[sha].get('red', [])
-    checks = fetch(repo, sha)
+    """(resultado, checks en rojo). Solo se cachea `green`: un rojo puede pasar a verde con un re-run."""
+    if sha in cache and cache[sha].get('ci') == 'green':
+        return 'green', []
+    checks = latest_per_name(fetch(repo, sha))
     res = classify_checks(checks)
     red = sorted({c.get('name') for c in checks if (c.get('conclusion') or '').lower() in CI_RED})
-    if res in ('green', 'red'):
-        cache[sha] = {'ci': res, 'red': red}
+    if res == 'green':
+        cache[sha] = {'ci': res}
+    else:
+        cache.pop(sha, None)
     return res, red
 
 

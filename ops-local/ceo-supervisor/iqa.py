@@ -3,7 +3,7 @@
 
 Cada pasada (timer de 10 min) compara, por proyecto, lo desplegado en producción con la rama principal:
 los merges sin desplegar forman un lote. Cuando el lote cumple el umbral (tamaño o edad, asentado, CI),
-el detector crea una tarea Paperclip asignada al agente «OMP QA Integración». El agente revisa el lote
+el detector crea una tarea Paperclip asignada al agente «OMP Integración de lotes». El agente revisa el lote
 y publica una Decisión `iqa.batch_verdict` con `metadata.heads`. El detector invalida esa Decisión
 cuando cambia un head, amplía la misma tarea con lo nuevo, cierra el lote al desplegar y respeta el
 descarte del propietario. Nunca despliega, mergea ni escribe en Netcup: por SSH solo ejecuta

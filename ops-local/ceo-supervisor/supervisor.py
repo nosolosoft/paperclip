@@ -1003,11 +1003,17 @@ def cmd_return(args):
                         coalesce(i.execution_state->>'qaVerdict',''),
                         coalesce(i.execution_state->'currentParticipant'->>'userId',''),
                         coalesce(i.execution_state->'returnAssignee'->>'agentId',''),
-                        {heads_sql('i')}
+                        {heads_sql('i')}, coalesce(i.execution_policy::text, '')
                  from issues i where i.company_id='{co}' and i.identifier='{args.identifier}'""")
     if not rows:
         return fail_return('tarea no encontrada')
-    iid, pid, status, stage, verdict, participant, ret, heads = rows[0]
+    iid, pid, status, stage, verdict, participant, ret, heads, policy_txt = rows[0]
+    try:
+        policy = json.loads(policy_txt) if policy_txt else None
+    except ValueError:
+        policy = None
+    if not isinstance(policy, dict) or not any(s.get('type') == 'review' for s in policy.get('stages') or []):
+        return fail_return('la tarea no tiene una política con etapa de revisión (QA)')
     if pid not in (cfg.get('projects') or {}):
         return fail_return('la tarea no pertenece a un proyecto supervisado')
     if status != 'in_review' or stage != 'approval' or verdict != 'pass':
@@ -1028,11 +1034,12 @@ def cmd_return(args):
             return fail_return('ya se devolvió esta tarea para este head')
         if sum(1 for a in rets if a.get('at', 0) > now - 86400) >= RETURN_MAX_24H:
             return fail_return(f'más de {RETURN_MAX_24H} devoluciones en 24 h')
-    # Transición nativa «solicitar cambios» de la etapa de aprobación: el token de board actúa como el
-    # propietario (aprobador activo); status distinto de in_review con comentario => changes_requested,
-    # vuelve a returnAssignee y conserva la política (QA volverá a revisar). No usar todo/executionPolicy:null:
-    # eso es el override de board que borra executionState (422 final_participant_required en NSS-939).
-    payload = {'status': 'in_progress',
+    # La transición nativa «solicitar cambios» desde la aprobación (status in_progress) devuelve al Engineer,
+    # pero al reenviar a in_review Paperclip vuelve a la etapa que pidió cambios (la aprobación del
+    # propietario) y se salta QA sobre el head nuevo (NSS-1022, 26-nov). Se reaplica la misma política con
+    # el Engineer asignado: reinicia executionState y el siguiente in_review empieza por la etapa de QA.
+    # Nunca executionPolicy:null (borra la política: 422 final_participant_required en NSS-939).
+    payload = {'status': 'todo', 'assigneeAgentId': ret, 'assigneeUserId': None, 'executionPolicy': policy,
                'comment': '**Triaje de merge (CEO): NO LISTA**\n\n' + body}
     code, resp = api(cfg, 'PATCH', f'/api/issues/{iid}', payload)
     applied = 200 <= code < 300

@@ -337,7 +337,9 @@ class CliTests(unittest.TestCase):
         self.body = os.path.join(self.body_dir, 'b.md')
         open(self.body, 'w').write('defecto en a.ts:3')
         self.calls = []
-        self.row = ['iid', '33333333-3333-3333-3333-333333333333', 'in_review', 'approval', 'pass', 'owner', ENG, 'b' * 40]
+        self.policy = {'mode': 'normal', 'stages': [{'id': 's1', 'type': 'review'}, {'id': 's2', 'type': 'approval'}]}
+        self.row = ['iid', '33333333-3333-3333-3333-333333333333', 'in_review', 'approval', 'pass', 'owner', ENG, 'b' * 40,
+                    json.dumps(self.policy)]
         self.orig = (s.q, s.http_request, s.time.sleep)
         s.q = self.fake_q
         s.http_request = self.fake_http
@@ -358,7 +360,9 @@ class CliTests(unittest.TestCase):
         if 'from agents' in sql:
             return [[self.agent_status]]
         if 'from issues i where' in sql:
-            return [self.row] if self.row else []
+            if not self.row:
+                return []
+            return [self.row if 'coalesce(i.execution_policy::text' in sql else self.row[:8]]
         if 'select status, coalesce(assignee_agent_id' in sql:
             return [self.after]
         return []
@@ -378,8 +382,9 @@ class CliTests(unittest.TestCase):
         rc, _ = self.run_return()
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(set(self.calls[0][3]), {'status', 'comment'})  # solicitar cambios nativo
-        self.assertEqual(self.calls[0][3]['status'], 'in_progress')
+        self.assertEqual(self.calls[0][3]['status'], 'todo')  # reinicia la etapa de QA con la misma política
+        self.assertEqual(self.calls[0][3]['executionPolicy'], self.policy)
+        self.assertEqual((self.calls[0][3]['assigneeAgentId'], self.calls[0][3]['assigneeUserId']), (ENG, None))
         self.assertEqual(self.calls[0][2], 'SECRETTOKEN123')
         rc, _ = self.run_return()  # mismo head: rechazado
         self.assertEqual(rc, 4)
@@ -538,7 +543,9 @@ class BoardCmdTests(unittest.TestCase):
         if '/*pairs*/' in sql:
             return [['b' * 40, 'https://github.com/o/r/pull/7']]
         if 'from issues i where' in sql:
-            return [self.row] if self.row else []
+            if not self.row:
+                return []
+            return [self.row if 'coalesce(i.execution_policy::text' in sql else self.row[:8]]
         if 'qa_merge_gate_completed' in sql:
             return [['1']] if self.closed else []
         if 'from heartbeat_runs r' in sql:
@@ -939,7 +946,8 @@ class BoardCmdTests(unittest.TestCase):
             self.assertEqual(st['qaWatch'], {})
 
     def test_return_records_watch(self):
-        self.row = ['iid', self.PID, 'in_review', 'approval', 'pass', 'owner', ENG, 'b' * 40]
+        self.row = ['iid', self.PID, 'in_review', 'approval', 'pass', 'owner', ENG, 'b' * 40,
+                    self.json.dumps({'stages': [{'type': 'review'}, {'type': 'approval'}]})]
         rc, _ = CliTests.run_return(self)
         self.assertEqual(rc, 0)
         w = s.load_state()['qaWatch']['iid']

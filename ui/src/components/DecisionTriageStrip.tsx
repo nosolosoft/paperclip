@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlarmClock, CalendarClock, ChevronDown, Loader2, Plus, UserPlus, X } from "lucide-react";
+import { AlarmClock, CalendarClock, Check, ChevronDown, Loader2, Plus, UserPlus, X } from "lucide-react";
 import { buildAgentMentionHref, type Agent, type AttentionItem, type AttentionSourceKind } from "@paperclipai/shared";
 import { decisionQueuesApi } from "../api/decisionQueues";
 import { issuesApi } from "../api/issues";
@@ -169,8 +169,21 @@ export function DecisionTriageStrip({ item, companyId, agents }: DecisionTriageS
     },
     onError: onError("ask that agent for a recommendation"),
   });
+  // «Enterado»: archive an informational card (e.g. an issue in review waiting on someone else). Real
+  // decisions keep their own options, so this only applies to non-decision sources. Revivable from the
+  // Archived view.
+  const acknowledge = useMutation({
+    mutationFn: () => decisionQueuesApi.archive(companyId, sourceKind, sourceId),
+    onSuccess: () => {
+      invalidate();
+      pushToast({ title: "Marked as seen", body: "Archived. You can restore it from the Archived view.", tone: "success" });
+    },
+    onError: onError("mark as seen"),
+  });
+  const canAcknowledge = sourceKind !== "decision";
 
-  const pending = setDecideBy.isPending || setSnooze.isPending || addToQueue.isPending || removeFromQueue.isPending;
+  const pending = setDecideBy.isPending || setSnooze.isPending || addToQueue.isPending || removeFromQueue.isPending
+    || acknowledge.isPending;
   const decideBy = item.decideBy;
   const isDatePreset = decideBy != null && /^\d{4}-\d{2}-\d{2}$/.test(decideBy);
 
@@ -260,8 +273,15 @@ export function DecisionTriageStrip({ item, companyId, agents }: DecisionTriageS
         />
       </div>
 
-      {/* Snooze + route-to-agent. */}
+      {/* Acknowledge + snooze + route-to-agent. */}
       <div className="flex flex-wrap items-center gap-2">
+        {canAcknowledge && (
+          <Button type="button" variant="outline" size="xs" className="h-7 gap-1" disabled={pending}
+            onClick={() => acknowledge.mutate()}>
+            <Check className="h-3.5 w-3.5" />
+            Enterado
+          </Button>
+        )}
         {item.snoozedUntil ? (
           <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
             <AlarmClock className="h-3.5 w-3.5" />

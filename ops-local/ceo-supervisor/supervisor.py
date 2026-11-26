@@ -1201,8 +1201,11 @@ def cmd_merge(args):
         merges = [a for a in acks if a.get('type') == 'merge']
         if any(a.get('issueId') == iid and a.get('head') == args.head for a in merges):
             return fail_return('ya se mergeó esta tarea para este head')
-        if sum(1 for a in merges if a.get('at', 0) > now - 86400) >= MERGE_MAX_24H:
-            return fail_return(f'más de {MERGE_MAX_24H} merges en 24 h')
+        # El tope frena un CEO desbocado en modo `auto`; un merge con aprobación del propietario (de un solo
+        # uso, ligada a tarea y head) ya está autorizado uno a uno y no cuenta contra el tope.
+        auto_merges = [a for a in merges if not a.get('approvalId') and a.get('at', 0) > now - 86400]
+        if not approved and len(auto_merges) >= MERGE_MAX_24H:
+            return fail_return(f'más de {MERGE_MAX_24H} merges sin aprobación en 24 h')
         if approved and any(a.get('approvalId') == approved for a in merges):
             return fail_return('esta aprobación del propietario ya se usó en un merge')
         verds = [a for a in acks if a.get('type') == 'ack' and a.get('issueId') == iid and a.get('verdict')]

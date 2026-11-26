@@ -67,6 +67,14 @@ class CiInheritance(unittest.TestCase):
         red = [{'name': 'Tests', 'status': 'completed', 'conclusion': 'failure'}]
         self.assertEqual(iqa.ci_for_head(R, A1, [A2], {}, fetch=lambda r, s: red if s == A2 else []), ('red', ['Tests']))
 
+    def test_merge_only_head_inherits_pr_head(self):
+        fs = '\x1f'
+        items = iqa.parse_log(fs.join([A1, '30', f'{A3} {A2}', 'Merge pull request #189 from nosolosoft/NSS-1019-x']))
+        self.assertEqual(iqa.ci_fallback_shas(items, A1), [A2])
+        checks = {A2: [{'name': 'Frontend Tests', 'status': 'completed', 'conclusion': 'success'}]}
+        res = iqa.ci_for_head(R, A1, iqa.ci_fallback_shas(items, A1), {}, fetch=lambda r, s: checks.get(s, []))
+        self.assertEqual(res, ('green_inherited', []))
+
     def test_rerun_turns_red_green(self):
         cache = {}
         red = [{'id': 1, 'name': 'Cobertura', 'status': 'completed', 'conclusion': 'failure'}]

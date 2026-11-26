@@ -241,7 +241,7 @@ def ci_of(repo, sha, cache, fetch=fetch_checks):
 
 def ci_for_head(repo, head, older, cache, fetch=fetch_checks):
     """CI del head. Si el head no tiene checks (filtro `paths`, merge sin CI de push), hereda la del commit
-    más reciente con checks dentro del rango sin desplegar (`older`: primer padre, del más nuevo al más viejo)."""
+    más reciente con checks de `older` (`ci_fallback_shas`: del más nuevo al más viejo)."""
     res, red = ci_of(repo, head, cache, fetch)
     if res != 'none':
         return res, red
@@ -251,6 +251,18 @@ def ci_for_head(repo, head, older, cache, fetch=fetch_checks):
             continue
         return {'green': 'green_inherited', 'red': 'red'}.get(r2, 'pending'), red2
     return 'none', []
+
+
+def ci_fallback_shas(items, head):
+    """Commits de los que hereda CI un head sin checks, del más nuevo al más viejo: cada commit de primer padre
+    sin desplegar y, tras cada merge de PR, el head del PR (2.º padre), donde corre la CI de `pull_request`."""
+    out = []
+    for it in reversed(items):
+        if it['sha'] != head:
+            out.append(it['sha'])
+        if it.get('prHead'):
+            out.append(it['prHead'])
+    return out
 
 
 def parse_log(out):
@@ -265,7 +277,8 @@ def parse_log(out):
         if m and len(parents.split()) == 2:
             nm = NSS_RE.search(m.group(2))
             items.append({'kind': 'pr', 'number': int(m.group(1)), 'branch': m.group(2), 'sha': sha,
-                          'nss': f'NSS-{nm.group(1)}' if nm else None, 'ts': int(ct), 'subject': subject})
+                          'prHead': parents.split()[1], 'nss': f'NSS-{nm.group(1)}' if nm else None,
+                          'ts': int(ct), 'subject': subject})
         else:
             items.append({'kind': 'direct', 'sha': sha, 'ts': int(ct), 'subject': subject[:120]})
     items.reverse()
@@ -288,8 +301,7 @@ def observe_repo(rcfg, prev_prod, cache, batch_head=None):
     obs = {'repo': repo, 'head': head, 'prodSha': prod, 'prodNote': prod_note, 'diverged': False, 'items': items,
            'ci': None, 'red': []}
     if items:
-        older = [it['sha'] for it in reversed(items)][1:]
-        obs['ci'], obs['red'] = ci_for_head(repo, head, older, cache)
+        obs['ci'], obs['red'] = ci_for_head(repo, head, ci_fallback_shas(items, head), cache)
     if batch_head:
         obs['batchHeadDeployed'] = prod_note is None and is_ancestor(mirror, batch_head, prod)
     return obs

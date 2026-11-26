@@ -4844,12 +4844,18 @@ export function issueRoutes(
     const requestedStatus = typeof input.updateFields.status === "string"
       ? input.updateFields.status
       : null;
+    // Only real stage machinery blocks materialization. A stageless policy or a state that
+    // carries just a leftover monitor (e.g. an Engineer's CI wait) must not leave the final
+    // QA participant missing, or QA's verdict is rejected with final_participant_required.
+    const existingPolicy = normalizeIssueExecutionPolicy(input.existing.executionPolicy);
+    const existingState = parseIssueExecutionState(input.existing.executionState);
     if (
       !input.actorAgentId
       || (requestedStatus !== "in_review" && requestedStatus !== "done")
       || input.updateFields.executionPolicy !== undefined
-      || normalizeIssueExecutionPolicy(input.existing.executionPolicy)
-      || parseIssueExecutionState(input.existing.executionState)
+      || (existingPolicy?.stages.length ?? 0) > 0
+      || existingState?.currentStageId
+      || (existingState?.completedStageIds.length ?? 0) > 0
       || input.existing.assigneeAgentId !== input.actorAgentId
     ) return;
 

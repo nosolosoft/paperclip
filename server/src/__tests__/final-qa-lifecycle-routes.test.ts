@@ -753,6 +753,57 @@ describeEmbeddedPostgres("final QA lifecycle routes", () => {
     expect(engineerRun?.errorCode).toBeNull();
   });
 
+  it("materializes final QA despite a stageless policy and a leftover monitor state", async () => {
+    const seeded = await seedScenario();
+    const app = authenticatedApp();
+    await db
+      .update(issues)
+      .set({
+        executionPolicy: { mode: "normal", commentRequired: true, stages: [] },
+        executionState: {
+          status: "idle",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: null,
+          reviewRequest: null,
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+          qaVerdict: null,
+          qaEvidence: null,
+          monitor: {
+            status: "triggered",
+            kind: "external_service",
+            scheduledBy: "assignee",
+            notes: "Leftover CI wait",
+            serviceName: "GitHub Actions",
+            attemptCount: 7,
+            maxAttempts: 12,
+            nextCheckAt: null,
+            lastTriggeredAt: "2026-11-25T00:19:11.000Z",
+            timeoutAt: "2026-11-25T02:49:11Z",
+            recoveryPolicy: "wake_owner",
+            clearedAt: null,
+            clearReason: null,
+            externalRef: null,
+          },
+        },
+      })
+      .where(eq(issues.id, seeded.issueId));
+
+    await handoffToFinalQa(app, seeded);
+
+    const [storedIssue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+    expect(storedIssue).toMatchObject({ status: "in_review", assigneeAgentId: seeded.qaAgentId });
+    expect(storedIssue?.executionState).toMatchObject({
+      status: "pending",
+      currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: seeded.qaAgentId },
+    });
+  });
+
   it("rejects an agent opening a review stage that names itself as participant", async () => {
     const seeded = await seedScenario();
     const app = authenticatedApp();

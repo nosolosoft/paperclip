@@ -164,4 +164,26 @@ Respuestas: 201 creada; 409 por reutilizar `idempotencyKey` con otro contenido (
 Cuando el último comentario del propietario en la tarea del lote describe fallos que ha encontrado:
 1. Por cada fallo, crea (o comenta, si ya existe) la tarea de regresión de la sección 7 con su texto como evidencia.
 2. Comenta en la tarea del lote qué tareas creaste.
-3. `PATCH` de la tarea del lote a `done`. No crees Decisión nueva.
+3. `PATCH` de la tarea del lote: a `blocked` si hay una Decisión `iqa.post_deploy` abierta (sección 12), si no a `done`. No crees Decisión nueva.
+
+## 12. Comprobaciones tras el despliegue
+
+Te despierta `[detector] Lote desplegado en producción (…)`: el propietario ya desplegó los heads revisados y quedan puntos `tras_despliegue`.
+1. Lee la lista «Al desplegar» del documento `informe` (la última revisión de esos heads).
+2. `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/decisions` con exactamente estas claves:
+
+```json
+{"title": "<Proyecto>: comprueba <n> cosas en producción — desplegado (<repo corto> <head7>[, …])",
+ "body": "<lista numerada «Al desplegar»: dónde, pasos, resultado esperado y qué ya se verificó en el preview; «Si algo falla, escríbelo como comentario en <NSS del lote>.»>",
+ "ruleKey": "iqa.post_deploy",
+ "idempotencyKey": "iqa.post_deploy:<issueId>:<repo@sha separados por coma, ordenados por repo>",
+ "expiresAt": "<ahora + 14 días, ISO>",
+ "continuationPolicy": "none",
+ "metadata": {"issueId": "<id del lote>", "identifier": "<NSS del lote>", "project": "<P>", "heads": {"<repo>": "<sha>"}, "checks": 0},
+ "options": [
+  {"id": "ok", "label": "Comprobado, todo bien", "style": "primary", "effects": []},
+  {"id": "issues", "label": "He encontrado fallos (los he comentado en la tarea)", "style": "default", "effects": []}]}
+```
+
+3. `PATCH` de la tarea del lote a `blocked` con el comentario «Esperando las comprobaciones en producción del propietario (Decisión <id>)». No la pongas en `done`: el detector la cierra cuando el propietario responde la Decisión (o caduca).
+4. Fallos que el propietario comente: sección 11.

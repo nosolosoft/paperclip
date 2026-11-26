@@ -105,6 +105,7 @@ def load_state():
     st.setdefault('projects', {})
     st.setdefault('alerts', {})
     st.setdefault('ciCache', {})
+    st.setdefault('postDeploy', {})
     return st
 
 
@@ -299,7 +300,7 @@ def sql_str(s):
     return "'" + str(s).replace("'", "''") + "'"
 
 
-def read_issue(cfg, batch):
+def read_issue(cfg, batch, rule_key=None):
     """Estado de la tarea del lote desde la BD. Solo lectura."""
     co, iid, agent = cfg['companyId'], batch['issueId'], cfg['agentId']
     if not UUID_RE.match(iid or ''):
@@ -337,14 +338,15 @@ def read_issue(cfg, batch):
     for did, dstatus, chosen, meta, created in q(f"""
             select id::text, status, coalesce(chosen_option_id,''), coalesce(metadata::text,'{{}}'),
                    extract(epoch from created_at) from decisions
-            where company_id='{co}' and rule_key='{RULE_KEY}'
+            where company_id='{co}' and rule_key='{rule_key or RULE_KEY}'
               and (origin_issue_id='{iid}' or metadata->>'issueId'='{iid}') order by created_at desc"""):
         try:
             meta = json.loads(meta)
         except ValueError:
             meta = {}
         decisions.append({'id': did, 'status': dstatus, 'chosen': chosen or None, 'heads': meta.get('heads') or {},
-                          'verdict': meta.get('verdict'), 'createdAt': float(created)})
+                          'verdict': meta.get('verdict'), 'afterDeployChecks': meta.get('afterDeployChecks'),
+                          'createdAt': float(created)})
     busy = bool(q(f"select 1 from heartbeat_runs where company_id='{co}' and agent_id='{agent}' and status in {ACTIVE_RUN} limit 1"))
     return {'status': status, 'assignee': assignee or None, 'live': live, 'runAfterWoke': run_after,
             'lastRun': {'id': last[0][0], 'status': last[0][1], 'finishedAt': float(last[0][2])} if last else None,
@@ -598,9 +600,18 @@ def apply_action(cfg, name, batch, action, reason, obs, project_obs, now, state)
         for d in iss.get('decisions') or []:
             if d['status'] == 'open':
                 cancel_decision(cfg, d['id'])
-        if iss.get('status') not in ('done', 'cancelled') and not iss.get('live'):
-            patch_issue(cfg, iid, {'status': 'done'})
         teardown_preview(name)
+        checks = after_deploy_checks(batch, iss)
+        if checks:
+            heads = ', '.join(f"{r}@{h[:7]}" for r, h in sorted(batch_heads(batch).items()))
+            patch_issue(cfg, iid, {'status': 'todo', 'assigneeAgentId': agent, 'comment': (
+                f'{DETECTOR_PREFIX} Lote desplegado en producción ({heads}). Publica las {checks} comprobaciones '
+                '«Al desplegar» como Decisión `iqa.post_deploy` (playbook, sección 12).')})
+            state['postDeploy'][batch['identifier']] = {
+                'issueId': iid, 'identifier': batch['identifier'], 'project': name, 'heads': batch_heads(batch),
+                'checks': checks, 'wokeAt': now, 'createdAt': now, 'noProgressRuns': 0, 'wakeRetries': 0}
+        elif iss.get('status') not in ('done', 'cancelled') and not iss.get('live'):
+            patch_issue(cfg, iid, {'status': 'done'})
         return None
     if action == 'discarded':
         did = reason.split(':', 1)[1] if reason.startswith('decision:') else None
@@ -741,6 +752,68 @@ def set_alert(state, seen_keys, out, ident, reason, note, now):
     out.append({'identifier': ident, 'kind': 'batch', 'reason': reason, 'sinceAt': iso(since), 'note': note})
 
 
+POST_RULE_KEY = 'iqa.post_deploy'
+
+
+def after_deploy_checks(batch, iss):
+    """Comprobaciones «Al desplegar» del veredicto de los heads desplegados (0 si no hay)."""
+    ref = batch.get('reviewedHeads') or batch_heads(batch)
+    for d in iss.get('decisions') or []:
+        if d['heads'] == ref:
+            try:
+                return max(0, int(d.get('afterDeployChecks') or 0))
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def decide_post_deploy(entry, iss, now):
+    """Tarea de lote ya desplegada con comprobaciones pendientes en producción. Se cierra cuando el
+    propietario responde la Decisión `iqa.post_deploy` (o caduca); hasta entonces sigue abierta."""
+    if iss is None:
+        return 'none', 'issue_unreadable'
+    if iss['status'] == 'cancelled':
+        return 'forget', 'issue_cancelled'
+    decisions = iss['decisions']
+    if any(d['status'] in ('decided', 'dismissed', 'expired') for d in decisions):
+        return 'close', 'answered'
+    if any(d['status'] == 'open' for d in decisions):
+        return 'none', 'waiting_owner'
+    if iss['live'] or entry.get('stalled'):
+        return 'none', 'run_live' if iss['live'] else 'stalled'
+    last = iss['lastRun']
+    woke = float(entry.get('wokeAt') or 0)
+    if last and last['finishedAt'] > woke:
+        return 'rewake', 'no_decision'
+    if not iss['runAfterWoke'] and now - woke >= NO_RUN_RETRY_SEC and int(entry.get('wakeRetries') or 0) < WAKE_RETRY_MAX:
+        return 'rewake', 'no_run'
+    return 'none', 'waiting_run'
+
+
+def apply_post_deploy(cfg, entry, iss, action, reason, now):
+    """Devuelve True cuando la entrada se puede olvidar."""
+    iid, agent = entry['issueId'], cfg['agentId']
+    if action == 'forget':
+        return True
+    if action == 'close':
+        if iss['status'] not in ('done', 'cancelled') and not iss['live']:
+            patch_issue(cfg, iid, {'status': 'done', 'comment': f'{DETECTOR_PREFIX} Comprobaciones tras el despliegue respondidas: lote cerrado.'})
+        return True
+    if reason == 'no_run':
+        patch_issue(cfg, iid, {'assigneeAgentId': None})
+        patch_issue(cfg, iid, {'assigneeAgentId': agent, 'status': 'todo'})
+        entry['wakeRetries'] = int(entry.get('wakeRetries') or 0) + 1
+    else:
+        entry['noProgressRuns'] = int(entry.get('noProgressRuns') or 0) + 1
+        if entry['noProgressRuns'] > NO_PROGRESS_MAX:
+            entry['stalled'] = True
+            return False
+        patch_issue(cfg, iid, {'status': 'todo', 'assigneeAgentId': agent, 'comment':
+                               f'{DETECTOR_PREFIX} Falta la Decisión `iqa.post_deploy` con las comprobaciones «Al desplegar».'})
+    entry['wokeAt'] = now
+    return False
+
+
 def run_pass(cfg, now=None, apply=True):
     now = now or time.time()
     start = time.monotonic()
@@ -798,6 +871,30 @@ def run_pass(cfg, now=None, apply=True):
             'pending': {'heads': obs['heads'], 'items': obs['nItems'], 'ci': obs['ci']}, 'prod': obs['prod'],
             'plannedAction': action, 'reason': reason, 'acted': acted,
         }
+    for ident, entry in list(state['postDeploy'].items()):
+        try:
+            iss = read_issue(cfg, entry, POST_RULE_KEY)
+        except RuntimeError as e:
+            log(f'{ident}: bd: {e}')
+            continue
+        action, reason = decide_post_deploy(entry, iss, now)
+        if apply and cfg['enabled'] and action != 'none':
+            try:
+                if apply_post_deploy(cfg, entry, iss, action, reason, now):
+                    del state['postDeploy'][ident]
+                log(f'{ident}: post-deploy {action} ({reason}) ok')
+            except RuntimeError as e:
+                log(f'{ident}: post-deploy {action}: {e}')
+                set_alert(state, seen_keys, unattended, ident, 'batch_action_failed', f'{action}: {str(e)[:250]}', now)
+        if entry.get('stalled'):
+            set_alert(state, seen_keys, unattended, ident, 'batch_no_verdict', 'sin Decisión de comprobaciones tras el despliegue', now)
+        for d in (iss or {}).get('decisions', []):
+            if d['status'] == 'open':
+                notices.append({'id': f"iqa:{d['id']}", 'severity': 'high', 'identifier': ident,
+                                'titleAmbient': 'Comprobar tras el despliegue',
+                                'title': f"{decision_title(d['id']) or entry['project']} ({ident})",
+                                'note': f"{entry['checks']} comprobaciones en producción"})
+                break
     for key in list(state['alerts']):
         if key not in seen_keys:
             del state['alerts'][key]

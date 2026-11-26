@@ -174,6 +174,34 @@ class DeployedAndDiscarded(unittest.TestCase):
                          ('discarded', 'issue_cancelled'))
 
 
+class PostDeploy(unittest.TestCase):
+    def test_deploy_with_checks_keeps_task_open(self):
+        b = batch()
+        d = dict(dec(), afterDeployChecks=3)
+        state = {'postDeploy': {}}
+        with mock.patch.object(iqa, 'patch_issue') as p, mock.patch.object(iqa, 'cancel_decision') as c, \
+                mock.patch.object(iqa, 'teardown_preview'):
+            self.assertIsNone(iqa.apply_action(CFG, 'Periklos', b, 'deployed', 'prod', obs(issue=issue(decisions=[d])), {}, NOW, state))
+        c.assert_called_once_with(CFG, 'd1')
+        self.assertEqual(p.call_args[0][2]['status'], 'todo')
+        self.assertEqual(state['postDeploy']['NSS-1']['checks'], 3)
+
+    def test_deploy_without_checks_closes(self):
+        state = {'postDeploy': {}}
+        with mock.patch.object(iqa, 'patch_issue') as p, mock.patch.object(iqa, 'cancel_decision'), \
+                mock.patch.object(iqa, 'teardown_preview'):
+            iqa.apply_action(CFG, 'Periklos', batch(), 'deployed', 'prod', obs(issue=issue(status='in_progress', decisions=[dec()])), {}, NOW, state)
+        self.assertEqual(p.call_args[0][2], {'status': 'done'})
+        self.assertEqual(state['postDeploy'], {})
+
+    def test_closes_only_when_owner_answers(self):
+        e = {'issueId': 'i', 'wokeAt': NOW - 600}
+        self.assertEqual(iqa.decide_post_deploy(e, issue(status='blocked', decisions=[dec(status='open')]), NOW), ('none', 'waiting_owner'))
+        self.assertEqual(iqa.decide_post_deploy(e, issue(status='blocked', decisions=[dec(status='decided', chosen='ok')]), NOW)[0], 'close')
+        ran = issue(status='done', last_run={'id': 'r', 'status': 'succeeded', 'finishedAt': NOW - 60})
+        self.assertEqual(iqa.decide_post_deploy(e, ran, NOW), ('rewake', 'no_decision'))
+
+
 class Owner(unittest.TestCase):
     def test_owner_comment_wakes(self):
         o = obs(issue=issue(owner=[('c1', NOW - 60)]))

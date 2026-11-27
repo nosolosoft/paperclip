@@ -113,10 +113,15 @@ Comentario de veredicto `LISTA`:
 - CI: <verde, n/n> · QA Paperclip sobre este head: PASS
 - merge-tree: limpio · cadena con <otras PRs>: <limpia | orden sugerido>
 - Criterios: <n>/<n> comprobados contra el diff
-- Revisión: <reviewer | adversarial | sin revisor independiente> · avisos no bloqueantes: <lista o «ninguno»>
+- Revisión: <reviewer | adversarial | sin revisor independiente> · avisos no bloqueantes: <«ninguno» o la lista de abajo>
+
+Avisos no bloqueantes (uno por línea, cada uno con su propuesta de tarea):
+- <aviso, con file:line> → **Tarea: sí** — «<título propuesto>» (<proyecto>, prioridad <low|medium>; <por qué merece seguimiento>) | **Tarea: no** — <por qué: cosmético, ya cubierto por NSS-n abierta, especulativo, lo arregla otra PR del lote…>
 
 `gh pr merge <N> -R <owner/repo> --merge --match-head-commit <sha de 40>`
 ```
+
+Propón «sí» solo si el aviso describe un defecto o riesgo real y verificable que nadie más va a atender; «no» en el resto. Antes de proponer «sí», busca una tarea abierta equivalente (`GET /api/companies/$PAPERCLIP_COMPANY_ID/issues?q=<palabras clave>`) y, si existe, pon «no — ya cubierto por NSS-n». No crees tú la tarea: el propietario decide. Las mismas propuestas van en el `body` de `ceo.merge_approval`/`ceo.merge_ready`/`ceo.merged` (es el comentario de veredicto) y, con veredicto NO LISTA, para los avisos que no sean defectos devueltos.
 
 Creación de Decisiones: `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/decisions` con la credencial del agente. El esquema es estricto: ninguna clave fuera de estas.
 

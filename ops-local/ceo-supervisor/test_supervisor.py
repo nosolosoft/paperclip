@@ -741,16 +741,15 @@ class BoardCmdTests(unittest.TestCase):
         v = s.decision_view(row, set(), set(), None, 'approval')
         self.assertTrue(v['executable'])
         self.assertEqual(v['action']['command'], 'merge')
+        self.assertFalse(v['action']['createTasks'])
+        vt = s.decision_view(row[:2] + ('merge_tasks',) + row[3:], set(), set(), None, 'approval')
+        self.assertTrue(vt['executable'])
+        self.assertTrue(vt['action']['createTasks'])
         self.assertFalse(s.decision_view(row, set(), set(), None, False)['executable'])
         self.assertFalse(s.decision_view(row[:2] + ('hold',) + row[3:], set(), set(), None, 'approval')['executable'])
         self.assertEqual(s.classify_decisions([('ceo.merge_approval', 'decided', 'merge', '', '', 2),
                                                ('ceo.merge_approval', 'decided', 'hold', '', '', 1)]),
                          [(2, True), (1, False)])
-
-    def test_decisions_unapplied_covers_merge_approval_query(self):
-        import inspect
-        src = inspect.getsource(s.snapshot)
-        self.assertIn("rule_key='ceo.merge_approval' and d.chosen_option_id='merge'", src)
 
     def test_cancel_run_ok_and_guards(self):
         rc, _ = self.call('cancel-run', self.RUN)

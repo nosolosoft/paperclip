@@ -8,7 +8,7 @@ Te ha despertado el detector con un comentario en tu tarea permanente «Supervis
 
 Las decisiones del propietario decididas sin `ack-decision` final llegan como señales `kind: "decision"` en `SUP pending --route merge` (`ceo.merge_approval`, primero en la lista, con `detail.decision` = vista completa) y en `--route unblock` (`ceo.owner_action`). No dependas del wake `decision_decided` (puede llegar `skipped`). Trátalas **antes** que cualquier otra señal. Para una `ceo.owner_action` sigue la sección 0 de `/home/manu/proyectos/paperclip/ops-local/ceo-supervisor/playbooks/desbloqueo.md` (`claimed` → ejecutar `action.patch` → `acted`/`noop`; si `executable` es `false`: comentario con el motivo en la tarea, `ceo.owner_action` solo si el propietario debe rehacer la elección, y `noop`; respeta `capabilities.decisionApply`). Para una `ceo.merge_approval` (`detail.decision.ruleKey`):
 
-- `chosenOptionId` = `merge` y `executable` = `true`: `SUP ack-decision <id> --outcome claimed`; luego `SUP merge <NSS-n> --head <head de la decisión> --approved-decision <id>` (los códigos 0/6/4/5 de la sección 4, paso 5, y nunca `gh pr merge` tú). Con 0 o 6: Decisión `ceo.merged` (sección 9) y `SUP ack-decision <id> --outcome acted`. Con `4` porque **el head de la PR cambió** desde la aprobación (la PR integró la rama base o hubo commits nuevos) o porque **la PR tiene conflicto con la rama base** (Paperclip ya devuelve la tarea al Engineer para integrarlo: no hace falta nada del propietario): **no crees `ceo.owner_action`** ni preguntes al propietario; comenta en la tarea «Aprobación sobre `<head7>` superada (<head nuevo | conflicto con la base>): se repite el triaje cuando el head nuevo pase QA», `SUP ack-decision <id> --outcome noop --note "<head cambiado|conflicto>"` y deja que la señal del head nuevo siga el flujo normal (veredicto y una `ceo.merge_approval` nueva si es LISTA). Si hay conflicto pero la tarea **no** volvió al Engineer (sigue `in_review` sin run), devuélvela con `SUP return` (sección 4). Con cualquier otro `4` (CI rojo, caducada…) o `5`: comenta en la tarea por qué no se mergeó, crea `ceo.owner_action` con la explicación (solo `self`/`skip`) y `SUP ack-decision <id> --outcome noop --note "<motivo>"`. Con `4` y `retry: true` en la salida: igual, el propietario decide si reintenta.
+- `chosenOptionId` = `merge` o `merge_tasks` y `executable` = `true`: `SUP ack-decision <id> --outcome claimed`; luego `SUP merge <NSS-n> --head <head de la decisión> --approved-decision <id>` (los códigos 0/6/4/5 de la sección 4, paso 5, y nunca `gh pr merge` tú). Con 0 o 6: si `action.createTasks` es `true`, crea las tareas de `metadata.proposedTasks` de esa Decisión (sección 9, «Tareas propuestas»); después Decisión `ceo.merged` (sección 9, con las tareas creadas en el `body`) y `SUP ack-decision <id> --outcome acted`. Si el merge no se hace, no crees las tareas. Con `4` porque **el head de la PR cambió** desde la aprobación (la PR integró la rama base o hubo commits nuevos) o porque **la PR tiene conflicto con la rama base** (Paperclip ya devuelve la tarea al Engineer para integrarlo: no hace falta nada del propietario): **no crees `ceo.owner_action`** ni preguntes al propietario; comenta en la tarea «Aprobación sobre `<head7>` superada (<head nuevo | conflicto con la base>): se repite el triaje cuando el head nuevo pase QA», `SUP ack-decision <id> --outcome noop --note "<head cambiado|conflicto>"` y deja que la señal del head nuevo siga el flujo normal (veredicto y una `ceo.merge_approval` nueva si es LISTA). Si hay conflicto pero la tarea **no** volvió al Engineer (sigue `in_review` sin run), devuélvela con `SUP return` (sección 4). Con cualquier otro `4` (CI rojo, caducada…) o `5`: comenta en la tarea por qué no se mergeó, crea `ceo.owner_action` con la explicación (solo `self`/`skip`) y `SUP ack-decision <id> --outcome noop --note "<motivo>"`. Con `4` y `retry: true` en la salida: igual, el propietario decide si reintenta.
 - `hold`, descartada o caducada, o `executable` = `false`: comenta en la tarea el motivo, crea `ceo.owner_action` solo si el propietario debe rehacer la elección, y `SUP ack-decision <id> --outcome noop --note "<reason>"` (si no está ya registrada). No uses `SUP ack` con la clave `decision:<id>`: la señal se cierra con `ack-decision`.
 
 Después continúa con la sección 1.
@@ -115,13 +115,17 @@ Comentario de veredicto `LISTA`:
 - Criterios: <n>/<n> comprobados contra el diff
 - Revisión: <reviewer | adversarial | sin revisor independiente> · avisos no bloqueantes: <«ninguno» o la lista de abajo>
 
-Avisos no bloqueantes (uno por línea, cada uno con su propuesta de tarea):
-- <aviso, con file:line> → **Tarea: sí** — «<título propuesto>» (<proyecto>, prioridad <low|medium>; <por qué merece seguimiento>) | **Tarea: no** — <por qué: cosmético, ya cubierto por NSS-n abierta, especulativo, lo arregla otra PR del lote…>
+Avisos no bloqueantes (uno por línea; omite la sección si no hay):
+- <aviso, con file:line> → **Tarea: sí** — «<título propuesto>» (<proyecto>, prioridad <low|medium>; <qué fallo concreto evita o qué aporta>) | **Tarea: no** — <motivo en pocas palabras>
 
 `gh pr merge <N> -R <owner/repo> --merge --match-head-commit <sha de 40>`
 ```
 
-Propón «sí» solo si el aviso describe un defecto o riesgo real y verificable que nadie más va a atender; «no» en el resto. Antes de proponer «sí», busca una tarea abierta equivalente (`GET /api/companies/$PAPERCLIP_COMPANY_ID/issues?q=<palabras clave>`) y, si existe, pon «no — ya cubierto por NSS-n». No crees tú la tarea: el propietario decide. Las mismas propuestas van en el `body` de `ceo.merge_approval`/`ceo.merge_ready`/`ceo.merged` (es el comentario de veredicto) y, con veredicto NO LISTA, para los avisos que no sean defectos devueltos.
+**Listón para proponer tarea: alto.** Un aviso no bloqueante no es importante por serlo. Propón «sí» solo si se cumple todo: (1) describe un defecto o riesgo concreto y comprobado en el código (no «podría», «convendría», «por si acaso»); (2) tiene consecuencia real para usuarios, datos, seguridad, coste o para el siguiente cambio que toque ese código; (3) no lo atiende ya otra tarea abierta (búscala antes con `GET /api/companies/$PAPERCLIP_COMPANY_ID/issues?q=<palabras clave>`) ni otra PR del lote. Estilo, nombres, refactors opcionales, tests «extra», documentación menor, hipótesis sin reproducir y mejoras de gusto: siempre «no». Ante la duda, «no». Lo normal es que la mayoría de triajes tengan cero tareas propuestas. No crees tú la tarea en el triaje: el propietario decide. Las propuestas van en el `body` de `ceo.merge_approval`/`ceo.merge_ready`/`ceo.merged` (es el comentario de veredicto) y, con veredicto NO LISTA, para los avisos que no sean defectos devueltos.
+
+Cada «Tarea: sí» va también, estructurada, en `metadata.proposedTasks` de `ceo.merge_approval`: `[{"title": "…", "projectId": "<uuid del proyecto de la tarea triada>", "priority": "low|medium", "description": "<aviso con file:line, por qué importa, criterio de aceptación verificable, «Origen: triaje CEO de NSS-n / PR #N @ head7»>"}]` (máx. 3; si salen más, quédate con las 3 de más impacto). Sin propuestas: `metadata.proposedTasks` = `[]` y **sin** la opción `merge_tasks`.
+
+Tareas propuestas (al elegir el propietario `merge_tasks` y mergear con 0/6): por cada entrada, `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues` con `{"title", "description", "priority", "projectId", "status": "backlog"}`, sin assignee (no despierta a nadie; el propietario la asigna cuando quiera). Antes, repite la búsqueda de duplicados; si ya existe una abierta equivalente, no la crees y anótalo. Lista los NSS creados en un comentario de la tarea triada y en el `body` de `ceo.merged`.
 
 Creación de Decisiones: `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/decisions` con la credencial del agente. El esquema es estricto: ninguna clave fuera de estas.
 
@@ -179,13 +183,16 @@ Creación de Decisiones: `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPA
  "idempotencyKey": "ceo.merge_approval:<issueId>:<head>",
  "expiresAt": "<ahora + 72 h, ISO>",
  "continuationPolicy": "wake_origin_agent",
- "metadata": {"issueId": "<uuid>", "identifier": "NSS-947", "head": "<sha de 40>", "repo": "nosolosoft/pathtime", "pr": 197, "signalKey": "<key>"},
+ "metadata": {"issueId": "<uuid>", "identifier": "NSS-947", "head": "<sha de 40>", "repo": "nosolosoft/pathtime", "pr": 197, "signalKey": "<key>", "proposedTasks": []},
  "options": [
   {"id": "merge", "label": "Mergear", "style": "primary", "effects": []},
+  {"id": "merge_tasks", "label": "Mergear y crear las <n> tareas propuestas", "style": "default", "effects": []},
   {"id": "hold", "label": "No mergear", "style": "default",
    "effects": [{"type": "comment_on_issue", "targetIssueId": "<uuid de la tarea>", "staleness": "strict",
      "bodyMarkdown": "Propietario: no mergear (respuesta al veredicto LISTA del CEO sobre `<sha>`)."}]}]}
 ```
+
+Incluye la opción `merge_tasks` **solo** si `proposedTasks` no está vacío; con una sola tarea, etiqueta «Mergear y crear la tarea propuesta».
 
 `ceo.owner_action` (con «Aplicar recomendación»; solo cuando la acción la puedes ejecutar tú con tu credencial —`PATCH` de estado/assignee/comentario, respuesta de interacción, `PUT` de documento— o con un subcomando `SUP`):
 

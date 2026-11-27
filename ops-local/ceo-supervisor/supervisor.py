@@ -42,6 +42,7 @@ DISPATCH_MAX = 3  # disparos sin ack antes de dejar de insistir (pasa a unattend
 TOMBSTONE_SEC = 1800  # una clave borrada sigue aceptando `ack` este tiempo
 RETURN_VERIFY_SEC = 20
 MERGE_MAX_24H = 10
+MERGE_OPTIONS = ('merge', 'merge_tasks')  # opciones de ceo.merge_approval que autorizan el merge
 MERGE_POLL_TRIES = 24  # x MERGE_POLL_SEC = 120 s esperando al gate de QA/merge
 MERGE_POLL_SEC = 5
 CANCEL_MAX_24H = 6
@@ -289,7 +290,7 @@ def snapshot(cfg, watch_ids=()):
                    extract(epoch from d.decided_at)::bigint, d.rule_key, coalesce(d.metadata->>'issueId','')
                  from decisions d left join issues i on i.id = d.origin_issue_id
                  where d.company_id='{co}' and d.origin_agent_id='{ceo}'
-                   and (d.rule_key='ceo.owner_action' or (d.rule_key='ceo.merge_approval' and d.chosen_option_id='merge'))
+                   and (d.rule_key='ceo.owner_action' or (d.rule_key='ceo.merge_approval' and d.chosen_option_id in ('merge','merge_tasks')))
                    and d.status='decided' and d.decided_at is not null and d.decided_at > now() - interval '7 days'""")]
     return dict(issues=issues, busy=busy, blockers=blockers, interactions=interactions, longRuns=long_runs,
                 mergeEpoch=merge_epoch, standing=standing, configRevs=cfg_revs, qaWatch=qa_watch,
@@ -1189,7 +1190,7 @@ def cmd_merge(args):
         if not arow:
             return fail_return('Decisión de aprobación no encontrada')
         a_status, a_chosen, a_rule, a_issue, a_head, a_age = arow[0]
-        if a_rule != 'ceo.merge_approval' or a_status != 'decided' or a_chosen != 'merge':
+        if a_rule != 'ceo.merge_approval' or a_status != 'decided' or a_chosen not in MERGE_OPTIONS:
             return fail_return(f'la Decisión no es una aprobación elegida (regla={a_rule}, status={a_status}, opción={a_chosen})')
         if a_issue != iid or a_head != args.head:
             return fail_return('la Decisión de aprobación es de otra tarea o de otro head')
@@ -1403,7 +1404,7 @@ def decision_view(row, final, claimed, cur, cap_ok):
     if status != 'decided' or rule not in ('ceo.owner_action', 'ceo.merge_approval'):
         reason = f'decisión no aplicable (status={status}, regla={rule})'
     elif rule == 'ceo.merge_approval':
-        if chosen != 'merge':
+        if chosen not in MERGE_OPTIONS:
             reason = f"opción {chosen or 'ninguna'} sin acción"
         elif did in final:
             reason = 'ya registrada con ack-decision'
@@ -1414,7 +1415,7 @@ def decision_view(row, final, claimed, cur, cap_ok):
         else:
             reason = None
         action = dict(command='merge', identifier=md.get('identifier'), head=md.get('head'), repo=md.get('repo'),
-                      pr=md.get('pr')) if chosen == 'merge' else None
+                      pr=md.get('pr'), createTasks=chosen == 'merge_tasks') if chosen in MERGE_OPTIONS else None
     elif not chosen or chosen in NO_ACTION_OPTIONS:
         reason = f"opción {chosen or 'ninguna'} sin acción"
     elif did in final:
@@ -1515,7 +1516,7 @@ def classify_decisions(rows):
             elif chosen == 'disagree':
                 res.append((ts, False))
         elif rule == 'ceo.merge_approval':
-            if chosen == 'merge':
+            if chosen in MERGE_OPTIONS:
                 res.append((ts, True))
             elif chosen == 'hold':
                 res.append((ts, False))

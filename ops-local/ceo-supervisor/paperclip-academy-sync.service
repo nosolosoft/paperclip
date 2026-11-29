@@ -1,0 +1,12 @@
+[Unit]
+Description=Paperclip develop -> academy sync for OppTests Academy (one pass)
+After=paperclip.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=540
+WorkingDirectory=/home/manu/proyectos/paperclip/ops-local/ceo-supervisor
+Environment=HOME=/home/manu
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -u academy_sync.py pass

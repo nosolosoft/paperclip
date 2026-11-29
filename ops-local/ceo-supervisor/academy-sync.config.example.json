@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "apiBase": "http://127.0.0.1:3100",
+  "companyId": "22889fc5-fcd0-4953-9c70-0a489d756b85",
+  "ownerUserId": "M5aAENtq5j1dgeOk0dSHI5RkUrzpiEJ9",
+  "projectId": "1439c414-3ae6-44ab-9bed-01310aa57a0b",
+  "source": "develop",
+  "target": "academy",
+  "syncBranch": "sync/develop-into-academy",
+  "minIntervalHours": 24,
+  "noChecksGraceMin": 20,
+  "committerEmail": "manuel@nosolosoft.es",
+  "expiry": {"date": "2027-01-10", "unlessIssueDone": "NSS-1052"},
+  "repos": [
+    {"repo": "nosolosoft/opptests-backend", "mirror": "/home/manu/.cache/paperclip-academy-sync/mirrors/opptests-backend.git", "forbiddenAddedPaths": ["opptests_api/migrations/"]},
+    {"repo": "nosolosoft/opptests-web-frontend", "mirror": "/home/manu/.cache/paperclip-academy-sync/mirrors/opptests-web-frontend.git", "forbiddenAddedPaths": []}
+  ]
+}

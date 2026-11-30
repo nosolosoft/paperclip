@@ -33,6 +33,7 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  sameRepoUrl,
   type ExecutionWorkspace,
   type ExecutionWorkspaceConfig,
 } from "@paperclipai/shared";
@@ -473,7 +474,7 @@ export async function ensureManagedProjectWorkspace(input: {
   if (input.repoUrl && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
     const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
       .then((result) => result.stdout.trim()).catch(() => null);
-    if (origin && origin !== input.repoUrl) {
+    if (origin && !sameRepoUrl(origin, input.repoUrl)) {
       cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
     }
   }
@@ -501,7 +502,7 @@ export async function ensureManagedProjectWorkspace(input: {
     // initial origin check and the atomic rename. Never adopt its other repo.
     const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
       .then((value) => value.stdout.trim()).catch(() => null);
-    if (origin && origin !== input.repoUrl) {
+    if (origin && !sameRepoUrl(origin, input.repoUrl)) {
       if (cwd !== defaultCwd) throw new Error("Managed checkout origin does not match the requested repository");
       return ensureManagedProjectWorkspace(input);
     }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { qaReviewEvidenceHandoffs, toQaReviewEvidenceV2 } from "../qa-review-evidence.js";
 import {
+  createProjectWorkspaceSchema,
   projectQaIntegrationConfigSchema,
   projectQaPolicySchema,
   qaReviewEvidenceSchema,
@@ -290,5 +291,17 @@ describe("project QA validators", () => {
       expect(qaReviewEvidenceHandoffs(null)).toEqual([]);
       expect(qaReviewEvidenceHandoffs(v2 as never)).toHaveLength(2);
     });
+  });
+});
+
+describe("project workspace repoUrl", () => {
+  it.each(["https://github.com/nosolosoft/x.git", "git@github.com:nosolosoft/x.git", "ssh://git@github.com/nosolosoft/x.git"])(
+    "accepts %s", repoUrl => {
+      expect(createProjectWorkspaceSchema.safeParse({ repoUrl }).success).toBe(true);
+    },
+  );
+
+  it.each(["not a url", "git@:nosolosoft/x.git", "github.com/nosolosoft/x"])("rejects %s", repoUrl => {
+    expect(createProjectWorkspaceSchema.safeParse({ repoUrl }).success).toBe(false);
   });
 });

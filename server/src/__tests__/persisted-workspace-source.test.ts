@@ -110,6 +110,22 @@ describe("persisted Git workspace source", () => {
     } } });
   });
 
+  it("accepts the same repository when origin is stored in SSH form and the workspace in HTTPS form", async () => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", "git@github.com:nosolosoft/original.git"]);
+    const workspace = { ...input.workspace, repoUrl: "https://github.com/nosolosoft/original.git" };
+    expect(await resolvePersistedGitWorkspaceSource({ ...input, workspace })).toBe(original);
+  });
+
+  it("still rejects an SSH origin for another repository", async () => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", "git@github.com:nosolosoft/original.git"]);
+    const workspace = { ...input.workspace, repoUrl: "https://github.com/nosolosoft/other.git" };
+    await expect(resolvePersistedGitWorkspaceSource({ ...input, workspace })).rejects.toMatchObject({
+      resultJson: { workspaceValidation: { reasonCode: "source_repository_mismatch" } },
+    });
+  });
+
   it("rejects changed origin identity even at the recorded managed path", async () => {
     const { original, input } = await fixture();
     await exec("git", ["-C", original, "remote", "set-url", "origin", "https://example.invalid/other.git"]);

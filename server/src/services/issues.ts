@@ -6704,6 +6704,32 @@ export async function readIssueCommentRunLogText(run: {
   return content;
 }
 
+async function assertNoExternalChannelBinding(
+  dbOrTx: Db,
+  existing: Pick<typeof issues.$inferSelect, "id" | "companyId">,
+) {
+  const externalBinding = await dbOrTx
+    .select({ id: chatConversations.id })
+    .from(chatConversations)
+    .where(
+      and(
+        eq(chatConversations.companyId, existing.companyId),
+        eq(chatConversations.issueId, existing.id),
+      ),
+    )
+    .limit(1)
+    .then((rows) => rows[0] ?? null);
+  if (externalBinding) {
+    throw conflict(
+      "Agent assignment cannot change while this task is bound to an external channel",
+      {
+        code: "chat_binding_agent_locked",
+        conversationId: externalBinding.id,
+      },
+    );
+  }
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -8653,6 +8679,22 @@ export function issueService(db: Db) {
         .where(eq(issues.id, id))
         .for("update")
         .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
+    },
+
+    /**
+     * Deterministic assignee-change validations that update() would run. Callers that
+     * perform irreversible side effects (cancelling the active run) before update()
+     * call this first so these rejections leave the run untouched.
+     */
+    preflightAgentReassignment: async (
+      existing: Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgentId">,
+      nextAssigneeAgentId: string | null,
+    ) => {
+      if (nextAssigneeAgentId === existing.assigneeAgentId) return;
+      await assertNoExternalChannelBinding(db, existing);
+      if (nextAssigneeAgentId) {
+        await assertAssignableAgent(db, existing.companyId, nextAssigneeAgentId, { kind: "work" });
+      }
     },
 
     getByIdentifier: async (identifier: string) => {
@@ -10918,26 +10960,7 @@ export function issueService(db: Db) {
         issueData.assigneeAgentId !== undefined &&
         issueData.assigneeAgentId !== existing.assigneeAgentId
       ) {
-        const externalBinding = await dbOrTx
-          .select({ id: chatConversations.id })
-          .from(chatConversations)
-          .where(
-            and(
-              eq(chatConversations.companyId, existing.companyId),
-              eq(chatConversations.issueId, existing.id),
-            ),
-          )
-          .limit(1)
-          .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-        if (externalBinding) {
-          throw conflict(
-            "Agent assignment cannot change while this task is bound to an external channel",
-            {
-              code: "chat_binding_agent_locked",
-              conversationId: externalBinding.id,
-            },
-          );
-        }
+        await assertNoExternalChannelBinding(dbOrTx as Db, existing);
       }
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()

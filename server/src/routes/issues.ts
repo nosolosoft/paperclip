@@ -15304,7 +15304,12 @@ async function applyDefaultQaDispositionRouting(input: {
       // Only this request may finish a mutation that intentionally stops its
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
+      let reassignmentCancelledRunId: string | null = null;
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
+        // Run deterministic assignee validations before the irreversible run cancel.
+        if (nextAssigneeAgentId !== existing.assigneeAgentId) {
+          await svc.preflightAgentReassignment(existing, nextAssigneeAgentId);
+        }
         await stopRunnerGoalForOwnershipChange({
           companyId: existing.companyId,
           issueId: existing.id,
@@ -15358,6 +15363,7 @@ async function applyDefaultQaDispositionRouting(input: {
             );
           }
           interruptedRunId = cancelled.id;
+          reassignmentCancelledRunId = cancelled.id;
         }
       }
 
@@ -15663,6 +15669,41 @@ async function applyDefaultQaDispositionRouting(input: {
           issue = await updateIssue();
         }
       } catch (err) {
+        if (
+          reassignmentCancelledRunId &&
+          existing.assigneeAgentId &&
+          existing.status !== "backlog" &&
+          !isClosedIssueStatus(existing.status)
+        ) {
+          // The reassignment cancelled the previous assignee's run but the update
+          // did not persist: restore its execution so the issue is not stranded.
+          try {
+            await heartbeat.wakeup(existing.assigneeAgentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "issue_reassignment_rolled_back",
+              payload: {
+                issueId: existing.id,
+                mutation: "update",
+                interruptedRunId: reassignmentCancelledRunId,
+              },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: existing.id,
+                taskId: existing.id,
+                wakeReason: "issue_reassignment_rolled_back",
+                source: "issue.update",
+                interruptedRunId: reassignmentCancelledRunId,
+              },
+            });
+          } catch (wakeErr) {
+            logger.error(
+              { err: wakeErr, issueId: existing.id, agentId: existing.assigneeAgentId },
+              "failed to re-wake previous assignee after reassignment rollback",
+            );
+          }
+        }
         if (err instanceof HttpError && err.status === 422) {
           logger.warn(
             {

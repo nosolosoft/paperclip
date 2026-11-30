@@ -12,6 +12,7 @@ import { parseIssueExecutionState } from "../../../services/issue-execution-poli
 const REVIEW_ONLY_AGENT_NAME_RE = /\b(qa|review|reviewer|approver)\b/i;
 const ENGINEERING_AGENT_ROLE_RE = /\b(engineer|developer|coder|builder)\b/i;
 const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
+const ISSUE_REASSIGNMENT_ROLLED_BACK_WAKE_REASON = "issue_reassignment_rolled_back";
 const ISSUE_REVIEW_PATH_LOST_WAKE_REASON = "issue_review_path_lost";
 const ISSUE_WORKSPACE_REQUIRED_REASONS: Record<string, true> = {
   issue_assigned: true,
@@ -128,11 +129,16 @@ export function decideIssueWakeEligibility(input: IssueWakeEligibilityInput): Is
     context?.reviewPathLost === true &&
     readNonEmptyString(context?.reviewPathConsumedRef) !== null;
   const inReviewRecoveryWake =
-    executionReviewParticipantRecoveryWake || acceptedInteractionContinuationWake || reviewPathRecoveryWake;
+    executionReviewParticipantRecoveryWake || acceptedInteractionContinuationWake || reviewPathRecoveryWake ||
+    wakeReason === ISSUE_REASSIGNMENT_ROLLED_BACK_WAKE_REASON;
   const authorizedResumeControl = input.isAuthorizedResumeControl === true && issue.assigneeAgentId === agent.id;
   const authorizedNativeStatusWake = input.isAuthorizedNativeStatusWake === true && issue.assigneeAgentId === agent.id;
+  // Restores the previous assignee's execution after a reassignment that
+  // cancelled its run was rolled back; valid in any open status.
+  const reassignmentRollbackWake = wakeReason === ISSUE_REASSIGNMENT_ROLLED_BACK_WAKE_REASON;
   const blockedRecoveryWake =
     blockedSourceScopedRecoveryWake || resolvedDependencyWake || authorizedResumeControl || authorizedNativeStatusWake ||
+    reassignmentRollbackWake ||
     (input.isAuthorizedExecutionContinuation === true && issue.assigneeAgentId === agent.id);
   if (issue.status === "blocked" && !blockedRecoveryWake) {
     return { allowed: false, reason: "issue_status_blocked" };

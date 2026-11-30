@@ -35,6 +35,7 @@ const mockIssueService = vi.hoisted(() => ({
   remove: vi.fn(),
   removeAttachment: vi.fn(),
   update: vi.fn(),
+  preflightAgentReassignment: vi.fn(),
   findMentionedAgents: vi.fn(),
 }));
 
@@ -549,6 +550,8 @@ describe("agent issue mutation checkout ownership", () => {
     mockIssueService.create.mockReset();
     mockIssueService.createChild.mockReset();
     mockIssueService.decomposeAcceptedPlan.mockReset();
+    mockIssueService.preflightAgentReassignment.mockReset();
+    mockIssueService.preflightAgentReassignment.mockResolvedValue(undefined);
     mockIssueService.getAttachmentById.mockReset();
     mockIssueService.getByIdentifier.mockReset();
     mockIssueService.getById.mockReset();
@@ -2979,6 +2982,37 @@ describe("agent issue mutation checkout ownership", () => {
         expect(mockIssueService.update).not.toHaveBeenCalled();
       },
     );
+
+    describe("board reassignment atomicity", () => {
+      const reassign = { assigneeAgentId: peerAgentId, assigneeUserId: null };
+
+      it("rejects a deterministic assignee conflict before cancelling the active run", async () => {
+        mockIssueService.preflightAgentReassignment.mockRejectedValue(
+          new HttpError(409, "Cannot assign work to a terminated agent", { code: "assignee_terminated" }),
+        );
+        const res = await request(handoffApp(boardActor())).patch(`/api/issues/${issueId}`).send(reassign);
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(mockIssueService.preflightAgentReassignment).toHaveBeenCalledWith(expect.objectContaining({ id: issueId }), peerAgentId);
+        expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+        expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+      });
+
+      it("re-wakes the previous assignee when the update fails after the run was cancelled", async () => {
+        mockIssueService.update.mockRejectedValue(
+          new HttpError(409, "Agent assignment cannot change", { code: "chat_binding_agent_locked" }),
+        );
+        const res = await request(handoffApp(boardActor())).patch(`/api/issues/${issueId}`).send(reassign);
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(ownerRunId, "Cancelled before issue reassignment",
+          expect.objectContaining({ errorCode: "issue_reassigned" }));
+        expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);
+        expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(ownerAgentId, expect.objectContaining({
+          reason: "issue_reassignment_rolled_back",
+          payload: expect.objectContaining({ issueId, interruptedRunId: ownerRunId }),
+        }));
+      });
+    });
 
     it.each(["agent", "unassigned"])("keeps the assignee's own run alive across an %s handoff (fork isOwnRunHandoff)", async target => {
       const res = await request(handoffApp({ ...ownerActor(), source: "agent_jwt" }))

@@ -35,6 +35,15 @@ describe("decideIssueWakeEligibility", () => {
       issue: { ...input.issue, assigneeAgentId: "other" } }))
       .toEqual({ allowed: false, reason: "issue_status_blocked" });
   });
+  it.each(["blocked", "todo", "in_progress", "in_review"])(
+    "admits the reassignment-rollback wake for the previous assignee on %s issues", (status) => {
+      const input = { ...INPUT, reason: "issue_reassignment_rolled_back",
+        contextSnapshot: { wakeReason: "issue_reassignment_rolled_back" },
+        issue: { ...INPUT.issue, status } };
+      expect(decideIssueWakeEligibility(input)).toEqual({ allowed: true });
+      expect(decideIssueWakeEligibility({ ...input, issue: { ...input.issue, assigneeAgentId: "other" } }))
+        .toEqual({ allowed: false, reason: "issue_assignee_changed" });
+    });
   it("rejects terminal tasks and project-scoped wakes without workspace", () => {
     expect(decideIssueWakeEligibility({ ...INPUT, issue: { ...INPUT.issue, status: "done" } }))
       .toEqual({ allowed: false, reason: "issue_status_done" });

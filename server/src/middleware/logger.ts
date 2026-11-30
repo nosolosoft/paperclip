@@ -199,7 +199,13 @@ export function createHttpLogger(baseLogger: Logger) {
             req.method,
             requestClassificationUrl(req),
           );
+          const errorDetails = ctx.error?.details;
+          const errorCode =
+            errorDetails && typeof errorDetails === "object" && "code" in errorDetails && typeof errorDetails.code === "string"
+              ? errorDetails.code
+              : undefined;
           return {
+            ...(errorCode ? { errorCode } : {}),
             // Provider SDK and validation errors sometimes echo the supplied
             // credential in their prose. Keep only a non-sensitive type marker
             // for setup routes; the status, route, and redacted body remain.

@@ -8,12 +8,50 @@
  * is constructed with workspaceReaperDeleteEnabled=false and only
  * inventoryTerminalWorkspaces() is called, which performs no DB writes and no git fetch.
  */
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createDb } from "@paperclipai/db";
+import { promisify } from "node:util";
+import { sql } from "drizzle-orm";
+import { createDb, type Db } from "@paperclipai/db";
 import { resolveMigrationConnection } from "@paperclipai/db/migration-runtime";
 import { executionWorkspaceService } from "../src/services/execution-workspaces.js";
+
+const exec = promisify(execFile);
+
+type Orphan = { path: string; branch: string | null; repo: string; sizeBytes: number | null };
+
+/** Git worktrees under `.paperclip/worktrees/` of project checkouts that no execution workspace row references. */
+async function findOrphanWorktrees(db: Db): Promise<Orphan[]> {
+  const projectRows = await db.execute(sql`select distinct cwd from project_workspaces where cwd is not null`);
+  const knownRows = await db.execute(sql`select cwd, provider_ref from execution_workspaces`);
+  const known = new Set<string>();
+  for (const row of knownRows as unknown as Array<{ cwd: string | null; provider_ref: string | null }>) {
+    if (row.cwd) known.add(path.resolve(row.cwd));
+    if (row.provider_ref) known.add(path.resolve(row.provider_ref));
+  }
+  const orphans: Orphan[] = [];
+  const seen = new Set<string>();
+  for (const { cwd } of projectRows as unknown as Array<{ cwd: string }>) {
+    if (!existsSync(path.join(cwd, ".git"))) continue;
+    const listing = await exec("git", ["-C", cwd, "worktree", "list", "--porcelain"], { maxBuffer: 16 * 1024 * 1024 })
+      .then((result) => result.stdout).catch(() => "");
+    for (const block of listing.split("\n\n")) {
+      const worktree = /^worktree (.+)$/m.exec(block)?.[1];
+      if (!worktree || !worktree.includes(`${path.sep}.paperclip${path.sep}worktrees${path.sep}`)) continue;
+      const resolved = path.resolve(worktree);
+      if (known.has(resolved) || seen.has(resolved)) continue;
+      seen.add(resolved);
+      const branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1] ?? null;
+      const sizeBytes = await exec("du", ["-sb", resolved])
+        .then((result) => Number.parseInt(result.stdout.split("\t")[0] ?? "", 10)).catch(() => null);
+      orphans.push({ path: resolved, branch, repo: cwd, sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : null });
+    }
+  }
+  return orphans;
+}
 
 const GIB = 1024 ** 3;
 
@@ -34,8 +72,12 @@ async function main() {
 
     const outDir = path.join(os.homedir(), ".local", "state");
     await mkdir(outDir, { recursive: true });
-    const outFile = path.join(outDir, `worktree-reaper-inventory-${utcCompactStamp()}.json`);
+    const stamp = utcCompactStamp();
+    const outFile = path.join(outDir, `worktree-reaper-inventory-${stamp}.json`);
     await writeFile(outFile, `${JSON.stringify(rows, null, 2)}\n`, "utf8");
+    const orphans = await findOrphanWorktrees(db);
+    const orphanFile = path.join(outDir, `worktree-orphans-${stamp}.json`);
+    await writeFile(orphanFile, `${JSON.stringify(orphans, null, 2)}\n`, "utf8");
 
     const counts = new Map<string, number>();
     let deleteTreeBytes = 0;
@@ -67,6 +109,12 @@ async function main() {
           `  ${row.issueIdentifier ?? "-"}\t${row.id}\t${row.status}\t${size}\t${row.reason ?? ""}\t${row.cwd ?? ""}`,
         );
       }
+    }
+
+    console.log(`\nORPHANS (${orphans.length}) — worktrees under .paperclip/worktrees/ with no execution workspace row (${orphanFile}):`);
+    for (const orphan of orphans) {
+      const size = orphan.sizeBytes == null ? "?" : formatGiB(orphan.sizeBytes);
+      console.log(`  ${orphan.branch ?? "-"}\t${size}\t${orphan.path}`);
     }
   } finally {
     await connection.stop();

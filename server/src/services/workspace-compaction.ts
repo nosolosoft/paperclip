@@ -23,6 +23,14 @@ export const REGENERABLE_WORKSPACE_DIR_NAMES: ReadonlySet<string> = new Set([
   ".svelte-kit",
   ".turbo",
   ".vite",
+  ".venv",
+  ".angular",
+  ".prerender",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".tokensave",
 ]);
 
 // Compaction never descends into these directories. `.paperclip` holds the

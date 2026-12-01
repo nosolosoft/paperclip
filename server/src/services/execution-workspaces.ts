@@ -1029,7 +1029,11 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
 
   if (repoRoot && baseRef) {
     try {
-      const counts = (await runGit(["rev-list", "--left-right", "--count", `${baseRef}...HEAD`], workspacePath)).stdout.trim();
+      const baseBranch = baseRef.replace(/^refs\/remotes\/origin\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "");
+      const remoteBaseRef = `refs/remotes/origin/${baseBranch}`;
+      const compareRef = await runGit(["rev-parse", "--verify", "--quiet", remoteBaseRef], workspacePath)
+        .then(() => remoteBaseRef, () => baseRef);
+      const counts = (await runGit(["rev-list", "--left-right", "--count", `${compareRef}...HEAD`], workspacePath)).stdout.trim();
       const match = /^(\d+)\s+(\d+)$/.exec(counts);
       if (!match) throw new Error("Git returned invalid ahead/behind counts");
       behindCount = Number(match[1]);
@@ -1814,6 +1818,8 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   const deferredInfoLoggedAt = new Map<string, number>();
   const DEFERRED_INFO_LOG_INTERVAL_MS = 60 * 60 * 1000;
   const NOT_RUNTIME_OWNED_REASON = "Workspace was not created by the runtime as a git worktree";
+  // A cleanup_failed row that is retryable is re-inspected at this cadence.
+  const CLEANUP_FAILED_RETRY_MS = 6 * 60 * 60 * 1000;
   const isRuntimeOwnedGitWorktree = (workspace: Pick<ExecutionWorkspaceRow, "metadata" | "providerType">) =>
     workspace.metadata?.createdByRuntime === true && workspace.providerType === "git_worktree";
 
@@ -1877,6 +1883,20 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       .limit(100));
   }
 
+  // True when `ancestor` is reachable from `descendant`. Fetches the descendant
+  // from origin when it is not present locally; any failure yields false.
+  async function headIsAncestorOf(cwd: string | null, ancestor: string, descendant: string): Promise<boolean> {
+    if (!cwd) return false;
+    try {
+      const present = await runGit(["cat-file", "-e", `${descendant}^{commit}`], cwd).then(() => true, () => false);
+      if (!present) await runGit(["fetch", "--no-tags", "origin", descendant], cwd);
+      await runGit(["merge-base", "--is-ancestor", ancestor, descendant], cwd);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function assessDelivery(
     workspace: ExecutionWorkspaceRow,
     git: ExecutionWorkspaceCloseGitReadiness | null,
@@ -1934,8 +1954,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           if (
             details.state === "merged"
             && details.headRef === workspace.branchName
-            && details.headSha === workspaceHeadSha
             && workspaceHeadSha !== null
+            && details.headSha
+            && (
+              details.headSha === workspaceHeadSha
+              || await headIsAncestorOf(workspace.cwd, workspaceHeadSha, details.headSha)
+            )
           ) {
             mergedPullRequest = true;
             break;
@@ -2006,6 +2030,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     __pycache__: true,
     ".mypy_cache": true,
     ".ruff_cache": true,
+    ".angular": true,
+    ".prerender": true,
+    dist: true,
   };
   // Additional names allowed only as exact top-level entries of the workspace.
   const REGENERABLE_TOP_LEVEL: Record<string, true> = {
@@ -2014,7 +2041,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     ".gstack": true,
     // Top-level smoke-test output only; nested names may contain application data.
     ".smoke": true,
-    dist: true,
     "test-results": true,
     coverage_html: true,
     htmlcov: true,
@@ -2063,6 +2089,23 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     }
     return null;
   }
+
+  // Top-level `data/` of path_times holds only dev/test databases and caches
+  // when every entry (walked with lstat, never following links) matches this.
+  const DISPOSABLE_DEV_DATA_FILE = /^(pathtimes\.(development|test)\.db(-wal|-shm)?|dev-secrets\.json|served-coverage\.json|deletions\/ledger\.ndjson)$/;
+  async function isDisposableDevDataDir(absolute: string, relative = ""): Promise<boolean> {
+    const entries = await fs.readdir(absolute, { withFileTypes: true });
+    for (const entry of entries) {
+      const entryRelative = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) return false;
+      if (entry.isDirectory()) {
+        if (!(await isDisposableDevDataDir(path.join(absolute, entry.name), entryRelative))) return false;
+      } else if (!entry.isFile() || !DISPOSABLE_DEV_DATA_FILE.test(entryRelative)) {
+        return false;
+      }
+    }
+    return true;
+  }
   const NESTED_REPOSITORIES_DIR = ".paperclip-repositories";
 
   // `.paperclip-repositories` holds full clones. It is only disposable when every
@@ -2101,13 +2144,17 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // preserved. Anything that is not a plain regenerable directory blocks.
   async function scanIgnoredData(cwd: string, records: string[]): Promise<{ reason: string | null; regenerable: string[] }> {
     const regenerable: string[] = [];
+    // The first blocking reason is kept, but scanning continues so regenerable
+    // directories next to unknown data can still be pruned. A reason always
+    // prevents deleting the worktree itself.
+    let firstReason: string | null = null;
     for (const record of records) {
       if (!record.startsWith("!! ")) continue;
       const relative = record.slice(3).replace(/\/$/, "");
       const absolute = path.resolve(cwd, relative);
-      if (!absolute.startsWith(`${cwd}${path.sep}`)) return { reason: `Ignored path escapes workspace: ${relative}`, regenerable };
+      if (!absolute.startsWith(`${cwd}${path.sep}`)) { firstReason ??= `Ignored path escapes workspace: ${relative}`; continue; }
       const stat = await fs.lstat(absolute);
-      if (stat.isSymbolicLink()) return { reason: `Ignored symlink requires preservation: ${relative}`, regenerable };
+      if (stat.isSymbolicLink()) { firstReason ??= `Ignored symlink requires preservation: ${relative}`; continue; }
       // `logs/` holds tracked files, so git lists its ignored files individually.
       // Only regular *.log / *.jsonl files directly under top-level logs/ are disposable.
       if (/^logs\/[^/]+\.(?:log|jsonl)$/.test(relative) && stat.isFile()) {
@@ -2116,22 +2163,26 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
       const topLevel = !relative.includes("/");
       const name = path.basename(relative);
+      if (relative === "data" && stat.isDirectory() && (await fs.realpath(absolute)).startsWith(`${cwd}${path.sep}`) && await isDisposableDevDataDir(absolute)) {
+        regenerable.push(absolute);
+        continue;
+      }
       const allowed =
         Object.hasOwn(REGENERABLE_ANYWHERE, name) ||
         (topLevel && (Object.hasOwn(REGENERABLE_TOP_LEVEL, name) || name === NESTED_REPOSITORIES_DIR));
-      if (!stat.isDirectory() || !allowed) return { reason: `Valuable or unknown ignored data: ${relative}`, regenerable };
-      if (!(await fs.realpath(absolute)).startsWith(`${cwd}${path.sep}`)) return { reason: `Ignored directory escapes workspace: ${relative}`, regenerable };
+      if (!stat.isDirectory() || !allowed) { firstReason ??= `Valuable or unknown ignored data: ${relative}`; continue; }
+      if (!(await fs.realpath(absolute)).startsWith(`${cwd}${path.sep}`)) { firstReason ??= `Ignored directory escapes workspace: ${relative}`; continue; }
       if (topLevel && name === NESTED_REPOSITORIES_DIR) {
         const nested = await nestedRepositoriesUnpublishedReason(absolute);
-        if (nested) return { reason: nested, regenerable };
+        if (nested) { firstReason ??= nested; continue; }
       }
       if (Object.hasOwn(SYMLINK_CHECKED, name)) {
         const escaping = await findEscapingSymlink(cwd, absolute);
-        if (escaping) return { reason: `Ignored symlink escapes workspace: ${path.relative(cwd, escaping)}`, regenerable };
+        if (escaping) { firstReason ??= `Ignored symlink escapes workspace: ${path.relative(cwd, escaping)}`; continue; }
       }
       regenerable.push(absolute);
     }
-    return { reason: null, regenerable };
+    return { reason: firstReason, regenerable };
   }
 
   // Cheap last check, run immediately before `git worktree remove`.
@@ -2205,7 +2256,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     if (!registered.includes(`worktree ${cwd}`)) return blocked("Workspace is not registered with Git at its canonical path");
     const records = (await runGit(["status", "--porcelain=v1", "--ignored", "--untracked-files=normal", "-z"], cwd)).stdout.split("\0");
     const scanned = await scanIgnoredData(cwd, records);
-    return scanned.reason ? blocked(scanned.reason) : { busy: false, reason: null, regenerable: scanned.regenerable };
+    return { busy: false, reason: scanned.reason, regenerable: scanned.regenerable };
   }
 
   async function pruneRegenerable(workspace: ExecutionWorkspaceRow, directories: string[]) {
@@ -2252,7 +2303,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       lock = await acquireGitWorktreeCleanupLock(workspace.providerRef ?? workspace.cwd!);
       const current = await terminalCleanupPreflight(workspace);
       if (current.busy) return current.reason ?? "Workspace became busy";
-      if (!current.reason) await pruneRegenerable(workspace, current.regenerable);
+      await pruneRegenerable(workspace, current.regenerable);
       return null;
     } catch (error) {
       return `inspection_failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -2342,7 +2393,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         preflight = { busy: true, reason: `inspection_failed: ${error instanceof Error ? error.message : String(error)}`, regenerable: [] };
       }
       if (preflight.busy) return result("deferred", preflight.reason);
-      if (preflight.reason) return result("blocked", preflight.reason);
+      if (preflight.reason) {
+        return preflight.regenerable.length > 0
+          ? result("prune_regenerable", `${preflight.reason}; only regenerable directories can be pruned`)
+          : result("blocked", preflight.reason);
+      }
       const { git, statusInspectionSucceeded } = await inspectGitCloseReadiness(toExecutionWorkspace(workspace));
       const assessment = await assessDelivery(workspace, git);
       let codeBlock: string | null = null;
@@ -2701,7 +2756,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const freshMetadata = (fresh?.metadata as Record<string, unknown> | null) ?? null;
       if (
         !fresh
-        || isClosedExecutionWorkspaceStatus(fresh.status)
+        || fresh.status === "archived"
         || fresh.closedAt
         || metadataHasReopenPendingConsumption(freshMetadata)
         || readExecutionWorkspaceLifecycleGeneration(freshMetadata) !== snapshotGeneration
@@ -3814,6 +3869,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         const baseCandidateFilter = and(
           sql<boolean>`${executionWorkspaces.sourceIssueId} IS NOT NULL`,
           or(and(inArray(executionWorkspaces.status, ["active", "idle", "in_review"]), isNull(executionWorkspaces.closedAt)),
+            and(
+              eq(executionWorkspaces.status, "cleanup_failed"),
+              isNull(executionWorkspaces.closedAt),
+              eq(executionWorkspaces.providerType, "git_worktree"),
+              sql`(${executionWorkspaces.metadata}->>'createdByRuntime') = 'true'`,
+              sql`coalesce(${executionWorkspaces.cleanupReason}, '') not like 'Workspace path does not exist%'`,
+            ),
             and(eq(executionWorkspaces.providerType, "plugin"), inArray(executionWorkspaces.status, ["archived", "cleanup_failed"]),
               sql`(${executionWorkspaces.metadata}->>'workspaceProviderRemoved') IS DISTINCT FROM 'true'`),
             opts.gitCacheExpirationEnabled ? and(inArray(executionWorkspaces.status, ["archived", "cleanup_failed"]),
@@ -3989,7 +4051,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // never runs in dry-run mode.
         const compactionPending = workspaceCompactionDelayMs !== null
           && deleteEnabled
-          && !isClosedExecutionWorkspaceStatus(workspace.status)
+          && workspace.status !== "archived"
           && !reopenPending
           && compactedTerminalAt.get(workspace.id) !== latestTerminalAt;
         const compactionDueAt = latestTerminalAt + (workspaceCompactionDelayMs ?? 0);
@@ -4015,7 +4077,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           }
         }
         if (workspace.providerType !== "plugin" && opts.gitCacheExpirationEnabled && (hasPendingGitExpiration(workspace)
-          || (workspace.mode === "isolated_workspace" && workspace.strategyType === "git_worktree"))) {
+          || (workspace.status !== "cleanup_failed" && workspace.mode === "isolated_workspace" && workspace.strategyType === "git_worktree"))) {
           const expirationDryRun = (opts.gitCacheExpirationDryRun ?? false) || !deleteEnabled;
           const expiration = await expireReconstructableGitWorkspace(db, workspace, {
             dryRun: expirationDryRun, expireBase: opts.gitBaseExpirationEnabled ?? false,
@@ -4059,7 +4121,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           if (terminalInspections.size >= 256) terminalInspections.delete(terminalInspections.keys().next().value!);
           terminalInspections.set(workspace.id, {
             revision, issueIds: new Set(issueTree.map(issue => issue.id)),
-            nextAt: now().getTime() + opts.terminalWorkspaceInspectionBackoffMs,
+            nextAt: now().getTime() + (workspace.status === "cleanup_failed"
+              ? CLEANUP_FAILED_RETRY_MS
+              : opts.terminalWorkspaceInspectionBackoffMs),
           });
         }
         const workspacePath = readNullableString(workspace.providerRef) ?? readNullableString(workspace.cwd);
@@ -4133,7 +4197,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         if (workspace.cleanupEligibleAt === null) {
           await fenceLifecycleGenerationWrite({
             workspaceId: workspace.id, expectedGeneration,
-            isWriteTarget: (fresh) => fresh.closedAt === null && ["active", "idle", "in_review"].includes(fresh.status),
+            isWriteTarget: (fresh) => fresh.closedAt === null && ["active", "idle", "in_review", "cleanup_failed"].includes(fresh.status),
             onSkip: () => undefined,
             write: async ({ tx }) => {
               await tx.update(executionWorkspaces).set({ cleanupEligibleAt: sql`coalesce(${executionWorkspaces.cleanupEligibleAt}, ${now().toISOString()}::timestamptz)`, cleanupReason: "issue_terminal" }).where(eq(executionWorkspaces.id, workspace.id));
@@ -4161,9 +4225,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               continue;
             }
           }
-          if (!preflight.reason && preflight.regenerable.length > 0) {
+          if (preflight.regenerable.length > 0) {
             const deferredReason = await pruneRegenerableUnderCleanupLock(workspace);
             if (deferredReason) { deferWorkspace(deferredReason); continue; }
+          }
+          if (workspace.status === "cleanup_failed" && workspace.cleanupReason === cleanupFailure) {
+            result.skippedUndelivered += 1;
+            continue;
           }
           await fenceLifecycleGenerationWrite({
             workspaceId: workspace.id, expectedGeneration,
@@ -4307,7 +4375,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             .where(and(
               eq(executionWorkspaces.id, workspace.id),
               eq(executionWorkspaces.companyId, workspace.companyId),
-              inArray(executionWorkspaces.status, ["active", "idle", "in_review"]),
+              inArray(executionWorkspaces.status, ["active", "idle", "in_review", "cleanup_failed"]),
               isNull(executionWorkspaces.closedAt),
               sql<boolean>`(${executionWorkspaces.metadata} ->> ${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY}) IS DISTINCT FROM 'true'`,
               sql<boolean>`EXISTS (

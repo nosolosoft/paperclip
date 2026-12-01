@@ -250,8 +250,21 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
     }
   }
 
-  async function expectWorkPreserved(worktreePath: string) {
+  async function compactionActivityCount(executionWorkspaceId: string) {
+    const rows = await db
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.entityId, executionWorkspaceId),
+        eq(activityLog.action, "execution_workspace.regenerable_files_removed"),
+      ));
+    return rows.length;
+  }
+
+  async function expectWorkPreserved(worktreePath: string, options: { reaperPrunedTopLevel?: boolean } = {}) {
     for (const relativePath of PRESERVED_PATHS) {
+      // The reaper prunes top-level .paperclip as regenerable next to unknown data.
+      if (options.reaperPrunedTopLevel && relativePath.startsWith(".paperclip/")) continue;
       expect(await exists(path.join(worktreePath, relativePath)), relativePath).toBe(true);
     }
     expect(await fs.readFile(path.join(worktreePath, "README.md"), "utf8")).toContain("uncommitted edit");
@@ -271,7 +284,7 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
     if (!gitCacheExpirationEnabled) expect(sweep.cleanupFailed).toBe(1);
     expect(await workspaceStatus(seeded.executionWorkspaceId)).toBe(gitCacheExpirationEnabled ? "active" : "cleanup_failed");
     await expectRegenerablePresent(seeded.worktreePath, false);
-    await expectWorkPreserved(seeded.worktreePath);
+    await expectWorkPreserved(seeded.worktreePath, { reaperPrunedTopLevel: !gitCacheExpirationEnabled });
     expect(await exists(path.join(seeded.worktreePath, "src/feature.ts"))).toBe(true);
     expect(await git(seeded.worktreePath, ["rev-parse", "HEAD"])).toBe(headBefore);
     expect(await git(seeded.repoRoot, ["rev-parse", `refs/heads/${seeded.branchName}`])).toBe(headBefore);
@@ -491,7 +504,8 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
   it("never compacts a shared workspace or a main checkout", async () => {
     const shared = await seedWorkspace({ mode: "shared_workspace" });
     expect(await service().sweepTerminalWorkspaces()).toMatchObject({ compacted: 0 });
-    await expectRegenerablePresent(shared.worktreePath, true);
+    // The reaper may still prune regenerable directories; compaction never ran.
+    expect(await compactionActivityCount(shared.executionWorkspaceId)).toBe(0);
 
     // A workspace row that points at the repository's main checkout (its .git
     // is a directory) is never compacted, whatever its strategy says.
@@ -579,6 +593,7 @@ describeEmbeddedPostgres("terminal workspace compaction", () => {
   it("does not compact when compaction is disabled", async () => {
     const seeded = await seedWorkspace();
     expect(await service({ workspaceCompactionDelayMs: null }).sweepTerminalWorkspaces()).toMatchObject({ compacted: 0 });
-    await expectRegenerablePresent(seeded.worktreePath, true);
+    // The reaper may still prune regenerable directories; compaction never ran.
+    expect(await compactionActivityCount(seeded.executionWorkspaceId)).toBe(0);
   }, 30_000);
 });

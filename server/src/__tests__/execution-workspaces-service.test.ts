@@ -8,7 +8,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -1262,6 +1262,94 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(await readReaperWorkspace(seeded.executionWorkspaceId)).toMatchObject({ status: "cleanup_failed" });
   });
 
+  it("archives a cleanup_failed row once a merged PR head descends from the worktree HEAD", async () => {
+    const seeded = await seedTerminalWorkspace({ mergedPr: true });
+    // A squash/rebase merge leaves a PR head that is a descendant of the worktree HEAD.
+    const descendant = (await readGit(seeded.repoRoot, [
+      "commit-tree", `${seeded.headSha}^{tree}`, "-p", seeded.headSha, "-m", "later PR head",
+    ]))!;
+    pullRequestDetailsByKey.set(`${seeded.companyId}:10623`, {
+      state: "merged", headRef: "PAP-16015-delivery", headSha: descendant,
+    });
+    await db.update(executionWorkspaces)
+      .set({ status: "cleanup_failed", cleanupReason: "Workspace has unpublished or undelivered commits" })
+      .where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+
+    expect(await svc.sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+    expect(await readReaperWorkspace(seeded.executionWorkspaceId)).toMatchObject({ status: "archived" });
+    await expect(fs.access(seeded.worktreePath)).rejects.toThrow();
+  }, 30_000);
+
+  it("prunes regenerable dirs beside unknown ignored data, stays cleanup_failed and does not repeat activity", async () => {
+    const seeded = await seedAncestryTerminalWorkspace();
+    const root = seeded.worktreePath;
+    await ignoreInWorktrees(root, "node_modules");
+    await ignoreInWorktrees(root, ".angular");
+    await ignoreInWorktrees(root, "notes.txt");
+    await fs.mkdir(path.join(root, "node_modules"), { recursive: true });
+    await fs.writeFile(path.join(root, "node_modules", "pkg.js"), "x\n");
+    await fs.mkdir(path.join(root, "opptests-app", ".angular", "cache"), { recursive: true });
+    await fs.writeFile(path.join(root, "opptests-app", "tracked.txt"), "t\n");
+    await runGit(root, ["add", "opptests-app/tracked.txt"]);
+    await runGit(root, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "track"]);
+    await runGit(path.resolve(root, "../../.."), ["merge", "--ff-only", (await readGit(root, ["rev-parse", "HEAD"]))!]);
+    await fs.writeFile(path.join(root, "opptests-app", ".angular", "cache", "a.json"), "{}\n");
+    await fs.writeFile(path.join(root, "notes.txt"), "keep\n");
+    const service = reaperService({ deleteEnabled: true });
+    const failedActivity = async () => {
+      const rows = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.entityId, seeded.executionWorkspaceId),
+        eq(activityLog.action, "execution_workspace.cleanup_failed"),
+      ));
+      return rows.length;
+    };
+
+    expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, cleanupFailed: 1 });
+    await expect(fs.access(path.join(root, "node_modules"))).rejects.toThrow();
+    await expect(fs.access(path.join(root, "opptests-app", ".angular"))).rejects.toThrow();
+    await expect(fs.readFile(path.join(root, "notes.txt"), "utf8")).resolves.toBe("keep\n");
+    expect(await readReaperWorkspace(seeded.executionWorkspaceId)).toMatchObject({ status: "cleanup_failed" });
+    expect(await failedActivity()).toBe(1);
+
+    expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, cleanupFailed: 0 });
+    expect(await readReaperWorkspace(seeded.executionWorkspaceId)).toMatchObject({ status: "cleanup_failed" });
+    expect(await failedActivity()).toBe(1);
+  }, 30_000);
+
+  it("treats a top-level data/ of only dev databases as disposable and blocks other data", async () => {
+    const disposable = await seedAncestryTerminalWorkspace();
+    await ignoreInWorktrees(disposable.worktreePath, "data");
+    await fs.mkdir(path.join(disposable.worktreePath, "data"), { recursive: true });
+    for (const name of ["pathtimes.development.db", "pathtimes.development.db-wal", "pathtimes.development.db-shm"]) {
+      await fs.writeFile(path.join(disposable.worktreePath, "data", name), "x");
+    }
+    expect(await inventoryEntryFor(disposable.executionWorkspaceId)).toMatchObject({ decision: "delete_tree" });
+
+    const valuable = await seedAncestryTerminalWorkspace();
+    await ignoreInWorktrees(valuable.worktreePath, "data");
+    await fs.mkdir(path.join(valuable.worktreePath, "data"), { recursive: true });
+    await fs.writeFile(path.join(valuable.worktreePath, "data", "pathtimes.development.db"), "x");
+    await fs.writeFile(path.join(valuable.worktreePath, "data", "private-places.sqlite"), "x");
+    const entry = await inventoryEntryFor(valuable.executionWorkspaceId);
+    expect(entry).toMatchObject({ decision: "blocked" });
+    expect(entry?.reason).toContain("Valuable or unknown ignored data: data");
+  });
+
+  it("proves ancestry against origin/<base> when the local base branch is stale", async () => {
+    const seeded = await seedAncestryTerminalWorkspace();
+    const row = await readReaperWorkspace(seeded.executionWorkspaceId);
+    const repoRoot = path.resolve(seeded.worktreePath, "../../..");
+    await runGit(repoRoot, ["branch", "develop", "main"]);
+    await fs.writeFile(path.join(seeded.worktreePath, "feature.txt"), "f\n");
+    await runGit(seeded.worktreePath, ["add", "feature.txt"]);
+    await runGit(seeded.worktreePath, ["commit", "-m", "Feature"]);
+    await runGit(repoRoot, ["push", "origin", `${row.branchName}:refs/heads/develop`]);
+    await runGit(repoRoot, ["fetch", "origin"]);
+    await db.update(executionWorkspaces).set({ baseRef: "develop" }).where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+
+    expect((await svc.getCloseReadiness(seeded.executionWorkspaceId))?.deliveryState).toBe("merged_by_ancestry");
+  }, 30_000);
+
   it("inventories terminal workspaces with zero database writes and the specified decisions", async () => {
     const clean = await seedAncestryTerminalWorkspace();
     const dirty = await seedAncestryTerminalWorkspace();
@@ -1503,11 +1591,13 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     else await fs.writeFile(target, "data\n");
 
     const entry = await inventoryEntryFor(seeded.executionWorkspaceId);
-    expect(entry).toMatchObject({ decision: "blocked" });
+    // The allowlisted log is still prunable, but the unknown data blocks tree deletion.
+    expect(entry).toMatchObject({ decision: "prune_regenerable" });
     expect(entry?.reason).toMatch(/Valuable or unknown ignored data|symlink/i);
 
     expect(await reaperService({ deleteEnabled: true }).sweepTerminalWorkspaces()).toMatchObject({ archived: 0 });
-    await expect(fs.readFile(okPath, "utf8")).resolves.toBe("ok\n");
+    await expect(fs.access(okPath)).rejects.toThrow();
+    await expect(fs.access(root)).resolves.toBeUndefined();
     if (isSymlink) await expect(fs.readlink(target)).resolves.toBe("../README.md");
     else await expect(fs.readFile(target, "utf8")).resolves.toBe("data\n");
   });
@@ -1564,7 +1654,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     await expect(fs.readFile(outsideTarget, "utf8")).resolves.toBe("outside sentinel\n");
   });
 
-  it("blocks a nested sub/dist as valuable or unknown ignored data", async () => {
+  it("treats a nested sub/dist as regenerable but still blocks tree deletion on unknown data", async () => {
     const seeded = await seedAncestryTerminalWorkspace();
     await ignoreInWorktrees(seeded.worktreePath, "dist");
     await fs.mkdir(path.join(seeded.worktreePath, "sub", "dist"), { recursive: true });
@@ -1572,9 +1662,11 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     await runGit(seeded.worktreePath, ["add", "sub/tracked.txt"]);
     await runGit(seeded.worktreePath, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "track"]);
     await fs.writeFile(path.join(seeded.worktreePath, "sub", "dist", "out.js"), "x\n");
+    await fs.writeFile(path.join(seeded.worktreePath, "secret.bin"), "x\n");
+    await ignoreInWorktrees(seeded.worktreePath, "secret.bin");
 
     const entry = await inventoryEntryFor(seeded.executionWorkspaceId);
-    expect(entry).toMatchObject({ decision: "blocked" });
+    expect(entry).toMatchObject({ decision: "prune_regenerable" });
     expect(entry?.reason).toContain("Valuable or unknown ignored data");
   });
 

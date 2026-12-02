@@ -505,6 +505,10 @@ class BoardCmdTests(unittest.TestCase):
                           '{"actions":{"apply":{"issueId":"%s","patch":{"status":"todo"},"expect":{"status":"todo"}}},"issueId":"%s"}'
                           % (self.XID, self.XID), 'NSS-1']]
         self.pr_after = 'OPEN'
+        self.pairs = [['b' * 40, 'https://github.com/o/r/pull/7']]
+        self.refs_by_repo = None
+        self.prs = {}
+        self.approvals = {}
 
     def tearDown(self):
         s.run_gh = self.orig_gh
@@ -512,10 +516,13 @@ class BoardCmdTests(unittest.TestCase):
 
     def fake_gh(self, args, timeout=90):
         self.gh_calls.append(args)
+        own = self.prs.get((args[args.index('-R') + 1], args[2]))  # PR concreta (repo, número) o la genérica self.pr
         if args[:2] == ['pr', 'view']:
             if args[-1] == 'state,mergeCommit':
-                return 0, self.json.dumps(dict(state=self.pr_after)), ''
-            return 0, self.json.dumps(self.pr), ''
+                return 0, self.json.dumps(dict(state=own['state'] if own else self.pr_after)), ''
+            return 0, self.json.dumps(own or self.pr), ''
+        if own and not self.merge_rc:
+            own['state'] = 'MERGED'
         return self.merge_rc, '', 'boom' if self.merge_rc else ''
 
     def fake_http(self, method, url, token, body=None, timeout=30):
@@ -527,9 +534,14 @@ class BoardCmdTests(unittest.TestCase):
 
     def fake_q(self, sql):
         if '/*approval*/' in sql:
+            for did, row in self.approvals.items():
+                if did in sql:
+                    return [row]
             return [self.approval] if self.approval else []
         if '/*ws*/' in sql:
-            return self.refs
+            if self.refs_by_repo is None:
+                return self.refs
+            return [[r] for repo, refs in self.refs_by_repo.items() if f"'%{repo}%'" in sql for r in refs]
         if '/*hold*/' in sql:
             return [['1']] if self.hold else []
         if '/*blockers*/' in sql:
@@ -541,7 +553,7 @@ class BoardCmdTests(unittest.TestCase):
         if 'select status, coalesce(assignee_agent_id' in sql:
             return [self.after]
         if '/*pairs*/' in sql:
-            return [['b' * 40, 'https://github.com/o/r/pull/7']]
+            return self.pairs
         if 'from issues i where' in sql:
             if not self.row:
                 return []
@@ -735,6 +747,159 @@ class BoardCmdTests(unittest.TestCase):
                 ('d2', 'NSS-1', 'i1', 'h0', 'in_review', 'ceo.merge_approval'),
                 ('d3', 'NSS-2', 'i9', 'h1', 'in_review', 'ceo.merge_approval')]
         self.assertEqual([d['id'] for d in s.stale_decisions(rows, st)], ['d2', 'd3'])
+
+    # ---- tareas con varias PRs (backend + frontend): una Decisión, un veredicto y un merge por PR
+    BE, FE = 'a' * 40, 'c' * 40
+    AID_BE, AID_FE = '99999999-9999-9999-9999-999999999998', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+
+    def two_prs(self, order):
+        """Backend (o/be#283, base academy) y frontend (o/fe#211, base develop), cada uno con su aprobación y su LISTA.
+        `order`: la aprobación del frontend lleva metadata.after = [head del backend]."""
+        import os
+        self.set_merge_cap('approval')
+        self.row[7] = f'{self.BE},{self.FE}'
+        self.pairs = [[self.BE, 'https://github.com/o/be/pull/283'], [self.FE, 'https://github.com/o/fe/pull/211']]
+        self.refs_by_repo = {'o/be': ['academy'], 'o/fe': ['develop']}
+        self.prs = {('o/be', '283'): dict(self.pr, headRefOid=self.BE, baseRefName='academy'),
+                    ('o/fe', '211'): dict(self.pr, headRefOid=self.FE, baseRefName='develop')}
+        os.remove(s.sp('acks.jsonl'))
+        for head in (self.BE, self.FE):
+            self.ack_verdict('LISTA', head)
+        self.approvals = {
+            self.AID_BE: ['decided', 'merge', 'ceo.merge_approval', 'iid', self.BE, '100'],
+            self.AID_FE: ['decided', 'merge', 'ceo.merge_approval', 'iid', self.FE, '100',
+                          self.json.dumps([self.BE] if order else [])]}
+
+    def ack_verdict(self, verdict, head=None):
+        s.append_ack(dict(type='ack', at=s.time.time(), issueId='iid', verdict=verdict, kind='merge', **({'head': head} if head else {})))
+
+    def merged_prs(self):
+        return [(c[4], c[2]) for c in self.merged_calls()]
+
+    def test_two_prs_without_order_merge_in_any_order_with_their_own_approval(self):
+        self.two_prs(order=False)
+        # el último ack de la tarea es el del frontend: aun así el backend se mergea (el veredicto es por PR)
+        self.assertEqual(self.approved(self.AID_FE, self.FE), 0)
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 0)
+        self.assertEqual(self.merged_prs(), [('o/fe', '211'), ('o/be', '283')])
+        self.assertEqual([(a['pr'], a['approvalId']) for a in s.read_acks() if a['type'] == 'merge'],
+                         [(211, self.AID_FE), (283, self.AID_BE)])
+
+    def test_approval_of_one_pr_does_not_cover_the_other(self):
+        self.two_prs(order=False)
+        self.assertEqual(self.approved(self.AID_BE, self.FE), 4)
+        self.assertEqual(self.approved(self.AID_FE, self.BE), 4)
+        self.assertEqual(self.merged_calls(), [])
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 0)
+        self.assertEqual(self.merged_prs(), [('o/be', '283')])
+
+    def test_each_pr_is_checked_on_its_own_repo_base_head_and_mergeability(self):
+        self.two_prs(order=False)
+        self.prs[('o/fe', '211')]['baseRefName'] = 'academy'  # la base del backend no vale para el repo del frontend
+        self.assertEqual(self.approved(self.AID_FE, self.FE), 4)
+        self.prs[('o/fe', '211')]['baseRefName'] = 'develop'
+        self.prs[('o/fe', '211')]['mergeable'] = 'CONFLICTING'
+        self.assertEqual(self.approved(self.AID_FE, self.FE), 4)
+        self.prs[('o/fe', '211')]['mergeable'] = 'MERGEABLE'
+        self.prs[('o/be', '283')]['headRefOid'] = 'd' * 40  # el backend avanzó tras la aprobación: head desactualizado
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 4)
+        self.assertEqual(self.approved(self.AID_BE, 'e' * 40), 4)  # y un head que QA no revisó
+        self.assertEqual(self.merged_calls(), [])
+        self.assertEqual(self.approved(self.AID_FE, self.FE), 0)  # los problemas de una PR no bloquean a la otra
+        self.prs[('o/be', '283')]['headRefOid'] = self.BE
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 0)
+        self.assertEqual(self.merged_prs(), [('o/fe', '211'), ('o/be', '283')])
+
+    def test_dependent_pr_waits_for_the_one_it_depends_on(self):
+        self.two_prs(order=True)
+        rc, out = self.call('merge', 'NSS-10', '--head', self.FE, '--approved-decision', self.AID_FE)
+        self.assertEqual(rc, 4)
+        self.assertEqual([(w['repo'], w['pr'], w['state']) for w in self.json.loads(out)['waitingFor']], [('o/be', 283, 'OPEN')])
+        self.assertEqual((self.merged_calls(), [a for a in s.read_acks() if a['type'] == 'merge']), ([], []))
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 0)  # el backend no depende de nadie
+        self.assertEqual(self.approved(self.AID_FE, self.FE), 0)  # la aprobación del frontend sigue vigente: no se gastó
+        self.assertEqual(self.merged_prs(), [('o/be', '283'), ('o/fe', '211')])
+
+    def test_after_flag_and_invalid_prerequisites(self):
+        self.two_prs(order=False)
+        self.set_merge_cap('auto')
+        merge = lambda *extra: self.call('merge', 'NSS-10', '--head', self.FE, *extra)[0]
+        self.assertEqual(merge('--after', self.BE), 4)  # backend aún OPEN
+        for bad in (self.FE, 'e' * 40, 'zz'):  # sí misma, head que no es de la tarea, no es un sha
+            self.assertEqual(merge('--after', bad), 4)
+        self.prs[('o/be', '283')].update(state='MERGED', baseRefName='otra-rama')  # mergeada, pero no en la rama de integración
+        self.assertEqual(merge('--after', self.BE), 4)
+        self.assertEqual(self.merged_calls(), [])
+        self.prs[('o/be', '283')]['baseRefName'] = 'academy'
+        self.assertEqual(merge('--after', self.BE), 0)
+        self.assertEqual(self.merged_prs(), [('o/fe', '211')])
+
+    def test_verdict_is_per_pr_and_a_sibling_not_lista_blocks(self):
+        self.two_prs(order=False)
+        self.ack_verdict('NO_LISTA', self.FE)  # el frontend tiene un defecto: no se mergea solo el backend
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 4)
+        self.ack_verdict('LISTA', self.FE)
+        self.ack_verdict('NO_REVISADA')  # veredicto posterior sin head: invalida a ambas
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 4)
+        self.assertEqual(self.approved(self.AID_FE, self.FE), 4)
+        self.assertEqual(self.merged_calls(), [])
+        self.ack_verdict('LISTA', self.BE)
+        self.ack_verdict('LISTA', self.FE)
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 0)
+
+    def test_pr_without_its_own_lista_cannot_merge(self):
+        import os
+        self.two_prs(order=False)
+        os.remove(s.sp('acks.jsonl'))
+        self.ack_verdict('LISTA', self.BE)  # el frontend no tiene veredicto
+        self.assertEqual(self.approved(self.AID_FE, self.FE), 4)
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 0)
+
+    def test_pending_detail_has_one_entry_and_verdict_per_pr(self):
+        be, fe = 'https://github.com/o/be/pull/283', 'https://github.com/o/fe/pull/211'
+        self.assertEqual(s.pr_list([self.BE, self.FE], [be, fe]),
+                         [dict(head=self.BE, url=be, repo='o/be', pr=283), dict(head=self.FE, url=fe, repo='o/fe', pr=211)])
+        self.assertEqual(s.pr_list([self.BE, self.FE], [be]),  # urls sin alinear: no se adivina
+                         [dict(head=self.BE, url=None, repo=None, pr=None), dict(head=self.FE, url=None, repo=None, pr=None)])
+        ack = lambda iid, v, h, d: dict(type='ack', issueId=iid, verdict=v, head=h, decisionId=d)
+        acks = [ack('iid', 'LISTA', self.BE, 'd1'), ack('iid', 'LISTA', self.FE, 'd2'), ack('iid', 'NO_LISTA', self.BE, 'd3'),
+                ack('otra', 'LISTA', self.FE, 'd4'), ack('iid', 'LISTA', 'f' * 40, 'd5'), dict(type='ack', issueId='iid')]
+        self.assertEqual(s.head_verdicts(acks, 'iid', [self.BE, self.FE]),
+                         {self.BE: dict(verdict='NO_LISTA', decisionId='d3'), self.FE: dict(verdict='LISTA', decisionId='d2')})
+
+    def test_stale_decisions_one_per_pr(self):
+        st = dict(signals={'k': dict(kind='merge', issueId='i1', detail=dict(heads=['h1', 'h2']))})
+        rows = [('d1', 'NSS-1', 'i1', 'h1', 'in_review', 'ceo.merge_approval'),
+                ('d2', 'NSS-1', 'i1', 'h2', 'in_review', 'ceo.merge_ready'),     # una merge_ready por PR: vigente
+                ('d3', 'NSS-1', 'i1', 'h1,h2', 'in_review', 'ceo.merge_ready'),
+                ('d4', 'NSS-1', 'i1', 'h2,h9', 'in_review', 'ceo.merge_ready'),  # h9 ya no es head de QA
+                ('d5', 'NSS-1', 'i1', '', 'in_review', 'ceo.merge_ready')]
+        self.assertEqual([d['id'] for d in s.stale_decisions(rows, st)], ['d4', 'd5'])
+
+    def test_stale_head_verdict_cannot_mask_a_headless_veto(self):
+        self.two_prs(order=False)
+        self.ack_verdict('NO_REVISADA')            # veto sin head
+        self.ack_verdict('LISTA', 'f' * 40)        # ack de un head ya retirado: no lo tapa
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 4)
+        self.assertEqual(self.merged_calls(), [])
+
+    def test_stale_decisions_dependent_approval_with_retired_after(self):
+        st = dict(signals={'k': dict(kind='merge', issueId='i1', detail=dict(heads=['h1', 'h2']))})
+        rows = [('d1', 'N', 'i1', 'h2', 'in_review', 'ceo.merge_approval', '["h1"]'),   # previa vigente
+                ('d2', 'N', 'i1', 'h2', 'in_review', 'ceo.merge_approval', '["h0"]'),   # previa cambiada
+                ('d3', 'N', 'i1', 'h2', 'in_review', 'ceo.merge_approval', 'null'),
+                ('d4', 'N', 'i1', 'h2', 'in_review', 'ceo.merge_approval', '{"x":1}'),
+                ('d5', 'N', 'i1', 'h2', 'in_review', 'ceo.merge_approval', '[1]')]
+        self.assertEqual([d['id'] for d in s.stale_decisions(rows, st)], ['d2', 'd4', 'd5'])
+
+    def test_gh_json_that_is_not_an_object_is_a_controlled_failure(self):
+        self.two_prs(order=True)
+        orig = self.fake_gh
+        s.run_gh = lambda args, timeout=90: (0, 'null', '') if args[2] == '283' else orig(args, timeout)
+        self.assertEqual(self.approved(self.AID_FE, self.FE), 5)   # PR previa
+        s.run_gh = lambda args, timeout=90: (0, '[]', '')
+        self.assertEqual(self.approved(self.AID_BE, self.BE), 5)   # la propia PR
+        self.assertEqual(self.merged_calls(), [])
 
     def test_decision_view_and_classify_merge_approval(self):
         row = (self.AID, 'decided', 'merge', 'ceo.merge_approval', 'x', '{"issueId":"iid","identifier":"NSS-10","head":"%s"}' % ('b' * 40), 'NSS-10')

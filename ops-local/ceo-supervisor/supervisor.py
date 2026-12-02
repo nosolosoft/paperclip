@@ -834,10 +834,31 @@ def last_verdict(acks, issue_id):
     return None
 
 
+def pr_list(heads, urls):
+    """Una entrada por PR de una señal de merge: heads y urls salen ordenados por head; si no cuadran, solo los heads."""
+    aligned = len(heads) == len(urls)
+    res = []
+    for n, h in enumerate(heads):
+        u = urls[n] if aligned else None
+        m = PR_URL_RE.match(u or '')
+        res.append(dict(head=h, url=u, repo=m.group(1) if m else None, pr=int(m.group(2)) if m else None))
+    return res
+
+
+def head_verdicts(acks, issue_id, heads):
+    """Último veredicto registrado de cada head vigente de la tarea (una señal con varias PRs tiene uno por PR)."""
+    res = {}
+    for a in acks:
+        if a.get('type') == 'ack' and a.get('issueId') == issue_id and a.get('verdict') and a.get('head') in heads:
+            res[a['head']] = dict(verdict=a['verdict'], decisionId=a.get('decisionId'))
+    return res
+
+
 def stale_decisions(rows, state):
     """rows: [(id, identifier, issueId, heads, issueStatus[, ruleKey])] de decisiones abiertas ceo.merge_ready / ceo.merge_approval.
     Las tareas ya `done` se dejan: caducan solas (target_completed) y cuentan como acuerdo.
-    Una aprobación (un solo head) es obsoleta si su head ya no es uno de los heads vigentes de la señal."""
+    Una Decisión de merge cubre uno o varios heads (una por PR en las tareas con varias PRs): es obsoleta si alguno
+    ya no es un head vigente de la señal, o si su `metadata.after` (7.º campo opcional) cita un head que ya no lo es."""
     cur = {}
     for k, e in (state.get('signals') or {}).items():
         if e['kind'] == 'merge':
@@ -845,15 +866,17 @@ def stale_decisions(rows, state):
     res = []
     for row in rows:
         did, ident, iid, heads, istatus = row[:5]
-        rule = row[5] if len(row) > 5 else 'ceo.merge_ready'
         if istatus == 'done':
             continue
         have = {h for h in (heads or '').split(',') if h}
-        if rule == 'ceo.merge_approval':
-            stale = iid not in cur or not have <= cur[iid]
-        else:
-            stale = iid not in cur or cur[iid] != have
-        if stale:
+        try:
+            after = json.loads(row[6]) if len(row) > 6 else []
+        except ValueError:
+            after = False
+        after = [] if after is None else after
+        # la aprobación de una PR dependiente caduca si su PR previa ya no es un head vigente (no se puede renovar el `after`)
+        if (not have or iid not in cur or not have <= cur[iid] or not isinstance(after, list)
+                or not all(isinstance(h, str) and h in cur[iid] for h in after)):
             res.append(dict(id=did, identifier=ident))
     return res
 
@@ -875,6 +898,10 @@ def cmd_pending(args):
     caps = effective_caps(cfg, st)
     for k, e in pend[:limit]:
         detail = dict(e['detail'], previousVerdict=last_verdict(acks, e['issueId']))
+        if e['kind'] == 'merge':  # una PR por entrada: con varias PRs hay un veredicto y una Decisión por head
+            heads = e['detail'].get('heads') or []
+            detail['prs'] = pr_list(heads, e['detail'].get('prUrls') or [])
+            detail['verdicts'] = head_verdicts(acks, e['issueId'], heads)
         if e['kind'] == 'decision':
             rows = decision_rows(cfg, e['detail'].get('decisionId'))
             detail['decision'] = view_of(cfg, rows[0], final, claimed, caps) if rows else None
@@ -884,7 +911,8 @@ def cmd_pending(args):
                remaining=max(0, len(pend) - limit), signals=sigs)
     if route == 'merge':
         rows = q(f"""select d.id::text, coalesce(i.identifier,''), coalesce(d.metadata->>'issueId',''),
-                            coalesce(d.metadata->>'heads', d.metadata->>'head', ''), coalesce(i.status,''), d.rule_key
+                            coalesce(d.metadata->>'heads', d.metadata->>'head', ''), coalesce(i.status,''), d.rule_key,
+                            coalesce(d.metadata->'after', '[]'::jsonb)::text
                      from decisions d left join issues i on i.id::text = d.metadata->>'issueId'
                      where d.company_id='{cfg['companyId']}' and d.status='open'
                        and d.origin_agent_id='{cfg['ceoAgentId']}' and d.rule_key in ('ceo.merge_ready','ceo.merge_approval')""")
@@ -1127,12 +1155,75 @@ def view_pr(repo, num):
         try:
             pr = json.loads(so)
         except ValueError:
+            pr = None
+        if not isinstance(pr, dict):
             return None, ('gh pr view devolvió JSON ilegible', '')
         if 'UNKNOWN' in (pr.get('mergeable'), pr.get('mergeStateStatus')) and attempt < MERGE_VIEW_RETRIES - 1:
             time.sleep(MERGE_VIEW_WAIT)
             continue
         break
     return pr, None
+
+
+def integration_refs(pid, repo):
+    """Ramas de integración (defaultRef) de los workspaces del proyecto que apuntan a `repo`."""
+    return {r[0] for r in q(f"""/*ws*/ select default_ref from project_workspaces where project_id='{pid}'
+                                and default_ref is not null and default_ref <> '' and repo_url ilike '%{repo}%'""") if r[0]}
+
+
+def merge_verdict_problem(verds, cur_heads, head):
+    """Veredictos registrados (acks con `verdict`, en orden) frente al merge de `head`. Devuelve (problema|None, ack LISTA de head).
+    El veredicto es por PR: el último de `head` debe ser LISTA, y no pueden contradecirlo ni otra PR vigente de la tarea
+    ni un veredicto posterior sin head (p. ej. NO_REVISADA). Los de heads ya superados no cuentan."""
+    cur = set(cur_heads)
+    by_head, anon = {}, None
+    for n, a in enumerate(verds):
+        if a.get('head') in cur:
+            by_head[a['head']] = (n, a)
+        elif not a.get('head'):  # los de heads ya superados se ignoran: no pueden tapar un veto sin head
+            anon = (n, a)
+    mine = by_head.get(head)
+    if not mine or mine[1]['verdict'] != 'LISTA':
+        return 'el último veredicto registrado para este head no es LISTA: regístralo con `ack --verdict LISTA --head` antes de mergear', None
+    other = sorted(h for h, (_, a) in by_head.items() if h != head and a['verdict'] != 'LISTA')
+    if other:
+        return f'otra PR de la tarea (head {other[0][:8]}) tiene un veredicto distinto de LISTA', None
+    if anon and anon[0] > mine[0] and anon[1]['verdict'] != 'LISTA':
+        return f"hay un veredicto {anon[1]['verdict']} posterior sin head concreto: repite el triaje", None
+    return None, mine[1]
+
+
+def pending_prerequisites(pid, cur_heads, pairs, after, head):
+    """Comprueba en GitHub que las PRs previas (`after`: heads de QA de la misma tarea) están MERGED en su rama de integración.
+    Devuelve (pendientes, fallo): fallo = (mensaje, código, extra) si no se puede comprobar; pendientes = [{head, repo, pr, state, base}]."""
+    waiting = []
+    for h in after:
+        if not isinstance(h, str) or not SHA_RE.match(h):
+            return None, (f'head previo inválido: {h!r}', 4, {})
+        if h == head:
+            return None, ('una PR no puede depender de sí misma', 4, {})
+        if h not in cur_heads:
+            return None, (f'el head previo {h[:8]} no es uno de los heads de QA de la tarea', 4, {})
+        url = next((u for hh, u in pairs if hh == h and u), None)
+        m = PR_URL_RE.match(url or '')
+        if not m:
+            return None, (f'la URL del handoff del head previo {h[:8]} no es una PR de GitHub ({url!r})', 4, {})
+        repo, num = m.group(1), m.group(2)
+        refs = integration_refs(pid, repo)
+        if not refs:
+            return None, (f'no se puede determinar la rama base (defaultRef) del repo {repo} en los workspaces del proyecto', 4, {})
+        rc, so, se = run_gh(['pr', 'view', num, '-R', repo, '--json', 'state,baseRefName'])
+        if rc != 0:
+            return None, ('gh pr view falló (PR previa)', 5, {'detail': gh_summary(se)})
+        try:
+            pr = json.loads(so)
+        except ValueError:
+            pr = None
+        if not isinstance(pr, dict):
+            return None, ('gh pr view devolvió JSON ilegible (PR previa)', 5, {})
+        if pr.get('state') != 'MERGED' or pr.get('baseRefName') not in refs:
+            waiting.append(dict(head=h, repo=repo, pr=int(num), state=pr.get('state'), base=pr.get('baseRefName')))
+    return waiting, None
 
 
 def cmd_merge(args):
@@ -1165,14 +1256,15 @@ def cmd_merge(args):
         return fail_return(f'la tarea no está en etapa de aprobación con QA PASS (status={status}, etapa={stage}, qaVerdict={verdict})')
     if args.head not in heads.split(','):
         return fail_return('--head no es uno de los heads de QA de la tarea')
-    url = next((u for h, u in handoff_pairs(co, iid) if h == args.head and u), None)
+    pairs = handoff_pairs(co, iid)
+    head_list = heads.split(',')
+    url = next((u for h, u in pairs if h == args.head and u), None)
     m = PR_URL_RE.match(url or '')
     if not m:
         return fail_return(f'la URL del handoff de QA para ese head no es una PR de GitHub ({url!r})')
     repo, num = m.group(1), m.group(2)
     # guardas de BD (antes de tocar GitHub)
-    refs = {r[0] for r in q(f"""/*ws*/ select default_ref from project_workspaces where project_id='{pid}'
-                                and default_ref is not null and default_ref <> '' and repo_url ilike '%{repo}%'""") if r[0]}
+    refs = integration_refs(pid, repo)
     if not refs:
         return fail_return(f'no se puede determinar la rama base (defaultRef) del repo {repo} en los workspaces del proyecto')
     if q(f"""/*hold*/ select 1 from decisions where company_id='{co}' and rule_key in ('ceo.merge_ready','ceo.merge_approval')
@@ -1182,20 +1274,30 @@ def cmd_merge(args):
     if q(f"""/*blockers*/ select 1 from issue_relations r join issues b on b.id = r.issue_id
              where r.company_id='{co}' and r.type='blocks' and r.related_issue_id='{iid}' and b.status not in ('done','cancelled')"""):
         return fail_return('la tarea tiene bloqueadores abiertos')
+    after = list(args.after or [])
     if approved:
         arow = q(f"""/*approval*/ select d.status, coalesce(d.chosen_option_id,''), coalesce(d.rule_key,''),
                             coalesce(d.metadata->>'issueId',''), coalesce(d.metadata->>'head',''),
-                            coalesce(extract(epoch from now() - d.decided_at)::bigint, 999999999)
+                            coalesce(extract(epoch from now() - d.decided_at)::bigint, 999999999),
+                            coalesce(d.metadata->'after', '[]'::jsonb)::text
                      from decisions d where d.company_id='{co}' and d.id='{approved}' and d.origin_agent_id='{cfg['ceoAgentId']}'""")
         if not arow:
             return fail_return('Decisión de aprobación no encontrada')
-        a_status, a_chosen, a_rule, a_issue, a_head, a_age = arow[0]
+        a_status, a_chosen, a_rule, a_issue, a_head, a_age, *a_extra = arow[0]
         if a_rule != 'ceo.merge_approval' or a_status != 'decided' or a_chosen not in MERGE_OPTIONS:
             return fail_return(f'la Decisión no es una aprobación elegida (regla={a_rule}, status={a_status}, opción={a_chosen})')
         if a_issue != iid or a_head != args.head:
             return fail_return('la Decisión de aprobación es de otra tarea o de otro head')
         if int(a_age) > APPROVAL_MAX_AGE:
             return fail_return('la aprobación del propietario tiene más de 72 h')
+        try:
+            a_after = json.loads(a_extra[0]) if a_extra else []
+        except ValueError:
+            a_after = False
+        a_after = [] if a_after is None else a_after
+        if not isinstance(a_after, list):
+            return fail_return('metadata.after de la Decisión de aprobación no es una lista de heads')
+        after += [h for h in a_after if h not in after]
     now = time.time()
     with locked():
         acks = read_acks()
@@ -1210,11 +1312,17 @@ def cmd_merge(args):
         if approved and any(a.get('approvalId') == approved for a in merges):
             return fail_return('esta aprobación del propietario ya se usó en un merge')
         verds = [a for a in acks if a.get('type') == 'ack' and a.get('issueId') == iid and a.get('verdict')]
-        last = verds[-1] if verds else None
-        if not last or last['verdict'] != 'LISTA' or last.get('head') != args.head:
-            return fail_return('el último veredicto registrado para esta tarea no es LISTA sobre este head: regístralo con `ack --verdict LISTA --head` antes de mergear')
+        problem, last = merge_verdict_problem(verds, head_list, args.head)
+        if problem:
+            return fail_return(problem)
         if not approved and now - last.get('at', 0) > MERGE_VERDICT_MAX_AGE:
             return fail_return('el veredicto LISTA tiene más de 2 h: repite el triaje')
+    waiting, failure = pending_prerequisites(pid, head_list, pairs, after, args.head)
+    if failure:
+        return fail_return(failure[0], failure[1], **failure[2])
+    if waiting:
+        return fail_return('hay PRs previas de la tarea sin mergear en su rama de integración: ' +
+                           ', '.join(f"{w['repo']}#{w['pr']}" for w in waiting), waitingFor=waiting)
     pr, err = view_pr(repo, num)
     if err:
         out({'ok': False, 'error': err[0], 'detail': err[1]})
@@ -1587,6 +1695,9 @@ def build_parser():
     me.add_argument('identifier')
     me.add_argument('--head', required=True)
     me.add_argument('--approved-decision')
+    me.add_argument('--after', action='append', metavar='HEAD',
+                    help='head de QA de otra PR de la tarea que debe estar ya MERGED antes de esta (repetible); '
+                         'se suma a metadata.after de la Decisión de aprobación')
     me.set_defaults(fn=cmd_merge)
     cr = sub.add_parser('cancel-run')
     cr.add_argument('run_id')

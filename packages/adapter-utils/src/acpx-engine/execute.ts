@@ -4566,6 +4566,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           sessionStore: createRuntimeStore({ stateDir: prepared.stateDir }),
           agentRegistry: prepared.agentRegistry,
           permissionMode: prepared.permissionMode,
+          // Do not advertise ACP client fs: acpx confines fs/write_text_file to
+          // the session cwd subtree, so edits to a second repo's worktree (backend
+          // + frontend issues) failed as an opaque "Internal error" while bash
+          // could write there anyway. The agent writes to disk itself instead.
+          fs: false,
           nonInteractivePermissions: prepared.nonInteractivePermissions,
           mcpServers: prepared.mcpServers,
           timeoutMs: prepared.timeoutSec > 0 ? prepared.timeoutSec * 1000 : undefined,

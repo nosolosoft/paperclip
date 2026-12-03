@@ -31,7 +31,7 @@ describe("bounded heartbeat result projections", () => {
   async function readSummary(client: Db["$client"], text: string, limit = 500) {
     const prefix = boundedRunResultText(sql`${text}::text`, limit);
     const query = dialect.sqlToQuery(sql`select jsonb_build_object('summary', ${prefix}) as result`);
-    const [row] = await client.unsafe(query.sql, query.params);
+    const [row] = await client.unsafe(query.sql, query.params as never[]);
     if ((await client.unsafe("select current_setting('server_encoding') as encoding"))[0].encoding === "SQL_ASCII") {
       expect(summarizeHeartbeatRunResultJson(row.result)?.summary).toBe(row.result.summary);
     }
@@ -68,6 +68,6 @@ describe("bounded heartbeat result projections", () => {
   it("does not scrub already-invalid interior UTF8 bytes", async () => {
     const value = sql`convert_from(decode('61c3616263','hex'), 'SQL_ASCII')`;
     const query = dialect.sqlToQuery(sql`select ${boundedRunResultText(value, 500)} as summary`);
-    await expect(clients[1].unsafe(query.sql, query.params)).rejects.toThrow(/invalid byte sequence/);
+    await expect(clients[1].unsafe(query.sql, query.params as never[])).rejects.toThrow(/invalid byte sequence/);
   });
 });

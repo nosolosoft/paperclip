@@ -882,7 +882,8 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       assigneeAgentId: engineerA,
       actorAgentId: engineerA,
     });
-    expect(created.originalEngineerAssigneeAgentId).toBe(engineerA);
+    const [createdRow] = await db.select().from(issues).where(eq(issues.id, created.id));
+    expect(createdRow?.originalEngineerAssigneeAgentId).toBe(engineerA);
 
     await services.issues.update({
       issueId: created.id,

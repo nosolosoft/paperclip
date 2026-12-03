@@ -71,7 +71,7 @@ describeEmbeddedPostgres("final QA lifecycle routes", () => {
         provider: "local_disk",
         objectKey: `${input.namespace}/${randomUUID()}`,
         contentType: input.contentType,
-        byteSize: input.body.length,
+        byteSize: Buffer.isBuffer(input.body) ? input.body.length : 0,
         sha256: "test-sha256",
         originalFilename: input.originalFilename,
       };

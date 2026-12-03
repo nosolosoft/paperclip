@@ -570,7 +570,7 @@ describeEmbeddedPostgres("authenticated GitHub CI recovery routes", () => {
       type: "board",
       source: "local_implicit",
       userId: "local-board",
-    }, (agentId, options) => heartbeat.wakeup(agentId, options));
+    }, (agentId, options) => heartbeat.wakeup(agentId, options as never));
 
     const response = await request(app)
       .post(`/api/companies/${company.companyId}/github-ci/reports`)

@@ -52,6 +52,7 @@ vi.mock("../services/index.js", async (importOriginal) => ({
     wakeup,
     getRun: async () => null,
     getActiveRunForAgent: async () => null,
+    getQueuedAssignmentRunForIssue: async () => null,
     reportRunActivity: async () => undefined,
   }),
 }));

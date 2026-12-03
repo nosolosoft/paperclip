@@ -29,6 +29,8 @@ export type RunSnapshot = {
    * or an agent pause. Release must not immediately re-queue such a run.
    */
   operatorStopped?: boolean;
+  retryableBeforeProviderWork?: boolean;
+  executionRetryAccounting?: Record<string, unknown> | null;
 };
 
 export type IssueSnapshot = {
@@ -55,6 +57,8 @@ export type IssueSnapshot = {
   projectWorkspaceId?: string | null;
   executionWorkspaceId?: string | null;
 };
+
+export type IssueAttributionSnapshot = Pick<IssueSnapshot, "id" | "responsibleUserId" | "parentId" | "originKind" | "originId" | "originRunId">;
 
 export type InvokableAgentSnapshot = {
   id: string;

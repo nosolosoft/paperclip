@@ -276,8 +276,8 @@ describe("Project QA policy", () => {
 
   describe("merge approver", () => {
     const USERS = [
-      { principalId: "user-1", status: "active" as const, user: { id: "user-1", email: "a@example.com", name: "Ana", image: null } },
-      { principalId: "user-2", status: "active" as const, user: { id: "user-2", email: "b@example.com", name: null, image: null } },
+      { principalId: "user-1", status: "active" as const, membershipRole: null, user: { id: "user-1", email: "a@example.com", name: "Ana", image: null } },
+      { principalId: "user-2", status: "active" as const, membershipRole: null, user: { id: "user-2", email: "b@example.com", name: null, image: null } },
     ];
     const AGENT_2 = "22222222-2222-4222-8222-222222222222";
 

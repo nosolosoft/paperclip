@@ -1,5 +1,7 @@
 import express from "express";
 import request from "supertest";
+import { getTableName, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
 
@@ -8,6 +10,7 @@ const mockIssueService = vi.hoisted(() => ({
   getByIdForUpdate: vi.fn(),
   findOpenAncestorCreatedByAgent: vi.fn(async () => null),
   assertCheckoutOwner: vi.fn(),
+  preflightAgentReassignment: vi.fn(async () => undefined),
   update: vi.fn(),
   createChild: vi.fn(),
   addComment: vi.fn(),
@@ -20,10 +23,11 @@ const mockIssueService = vi.hoisted(() => ({
 
 const mockHeartbeatService = vi.hoisted(() => ({
   wakeup: vi.fn(async () => undefined),
-  triggerIssueMonitor: vi.fn(async () => ({ outcome: "triggered" as const })),
+  triggerIssueMonitor: vi.fn(async (): Promise<{ outcome: "triggered" } | { outcome: "skipped"; reason: string }> => ({ outcome: "triggered" })),
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async () => null),
   getActiveRunForAgent: vi.fn(async () => null),
+  getQueuedAssignmentRunForIssue: vi.fn(async () => null),
   cancelRun: vi.fn(async () => null),
 }));
 
@@ -46,7 +50,7 @@ const runLockRows = vi.hoisted(() => () => ({
   then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
     Promise.resolve([{ ...mockRunRow }]).then(onFulfilled, onRejected),
 }));
-const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
+const mockDbSelectWhere = vi.hoisted(() => vi.fn((): Record<string, unknown> => ({
   for: runLockRows,
   then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
     Promise.resolve([{ ...mockRunRow }]).then(onFulfilled, onRejected),
@@ -64,7 +68,7 @@ const selectWhere = vi.hoisted(() => (...args: unknown[]) => ({
   orderBy: () => ({ limit: noRows, ...noRows() }),
   ...(mockDbSelectWhere as unknown as (...a: unknown[]) => Record<string, unknown>)(...args),
 }));
-const mockDbSelectFrom = vi.hoisted(() => vi.fn(() => ({ where: selectWhere })));
+const mockDbSelectFrom = vi.hoisted(() => vi.fn((_table?: unknown): { where: (...args: never[]) => unknown } => ({ where: selectWhere as (...args: never[]) => unknown })));
 const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
 const mockDbInsertValues = vi.hoisted(() => vi.fn(async () => undefined));
 const mockDbInsert = vi.hoisted(() => vi.fn(() => ({ values: mockDbInsertValues })));
@@ -74,7 +78,7 @@ const mockDb = vi.hoisted(() => ({
   transaction: mockDbTransaction,
 }));
 
-const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
+const mockLogActivity = vi.hoisted(() => vi.fn(async (_db: unknown, _input: unknown) => undefined));
 const mockIssueThreadInteractionService = vi.hoisted(() => ({
   listForIssue: vi.fn(async (): Promise<unknown[]> => []),
   acceptInteraction: vi.fn(),
@@ -98,7 +102,7 @@ const mockIssueApprovalService = vi.hoisted(() => ({
   listApprovalsForIssue: vi.fn(async (): Promise<unknown[]> => []),
 }));
 const mockAgentService = vi.hoisted(() => ({
-  getById: vi.fn(async (agentId: string) => ({
+  getById: vi.fn(async (agentId: string): Promise<Record<string, unknown>> => ({
     id: agentId,
     companyId: "company-1",
     role: agentId === "44444444-4444-4444-8444-444444444444" ? "qa" : "engineer",
@@ -106,7 +110,7 @@ const mockAgentService = vi.hoisted(() => ({
     permissions: null,
     orgChainHealth: { status: "healthy" },
   })),
-  list: vi.fn(async () => []),
+  list: vi.fn(async (): Promise<unknown[]> => []),
   resolveByReference: vi.fn(async (_companyId: string, reference: string) => ({
     ambiguous: false,
     agent: {
@@ -118,10 +122,10 @@ const mockAgentService = vi.hoisted(() => ({
   })),
 }));
 const mockProjectService = vi.hoisted(() => ({
-  getById: vi.fn(async () => null),
+  getById: vi.fn(async (): Promise<unknown> => null),
 }));
 const mockWorkProductService = vi.hoisted(() => ({
-  listForIssue: vi.fn(async () => []),
+  listForIssue: vi.fn(async (): Promise<unknown[]> => []),
 }));
 const mockRunnerGoalService = vi.hoisted(() => ({
   projection: vi.fn(async () => null),
@@ -303,7 +307,28 @@ describe("issue execution policy routes", () => {
       orgChainHealth: { status: "healthy" },
     }));
     mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
-    mockDbSelectFrom.mockImplementation(() => ({ where: selectWhere }));
+    mockDbSelectFrom.mockImplementation((table) => {
+      const name = getTableName(table as Parameters<typeof getTableName>[0]);
+      if (name !== "issues" && name !== "agents") return { where: selectWhere };
+      return { where: (condition: SQL) => {
+        const sqlQuery = new PgDialect().sqlToQuery(condition);
+        if (name === "agents" && sqlQuery.sql.includes('"role"')) {
+          return selectWhere(condition);
+        }
+        const ids = [...new Set(sqlQuery.params
+          .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
+        const rows = async () => name === "issues"
+          ? (await Promise.all(ids.map(id => mockIssueService.getById(id)))).filter(row => row && ids.includes(row.id))
+          : ids.map(id => ({ id, companyId: "company-1", permissions: null }));
+        const query = {
+          orderBy: () => query,
+          for: () => query,
+          then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+            rows().then(resolve, reject),
+        };
+        return query;
+      } };
+    });
     mockDbInsertValues.mockResolvedValue(undefined);
     mockDbTransaction.mockImplementation(async (callback: (tx: unknown) => Promise<unknown>) => callback({ insert: mockDbInsert, select: mockDbSelect }));
     mockRunRow.id = "55555555-5555-4555-8555-555555555555";
@@ -354,7 +379,7 @@ describe("issue execution policy routes", () => {
     { interrupt: true },
     { comment: "Continue now" },
   ])("rejects mixed snapshot-guarded updates before execution side effects: %j", async (controlFields) => {
-    const res = await request(await createApp({ type: "board", source: "local_implicit", userId: "local-board" }))
+    const res = await request(await createApp({ type: "board", source: "local_implicit", userId: "local-board", companyIds: ["company-1"], isInstanceAdmin: false }))
       .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
       .send({ expectedExecutionPolicy: null, executionPolicy: null, ...controlFields });
     expect(res.status).toBe(422);
@@ -366,7 +391,7 @@ describe("issue execution policy routes", () => {
   });
 
   it("rejects a snapshot without a policy update", async () => {
-    const res = await request(await createApp({ type: "board", source: "local_implicit", userId: "local-board" }))
+    const res = await request(await createApp({ type: "board", source: "local_implicit", userId: "local-board", companyIds: ["company-1"], isInstanceAdmin: false }))
       .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
       .send({ expectedExecutionPolicy: null });
     expect(res.status).toBe(422);
@@ -2397,11 +2422,11 @@ describe("issue execution policy routes", () => {
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
-  it("triggers a scheduled monitor immediately from the dedicated route", async () => {
+  it.each(["in_progress", "blocked"])("triggers a scheduled monitor on an %s task from the dedicated route", async (status) => {
     const issue = {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       companyId: "company-1",
-      status: "in_progress",
+      status,
       assigneeAgentId: "33333333-3333-4333-8333-333333333333",
       assigneeUserId: null,
       createdByUserId: "local-board",
@@ -2432,6 +2457,20 @@ describe("issue execution policy routes", () => {
         agentId: null,
       }),
     );
+  });
+
+  it.each(["execution_reconciliation_required", "monitor_dispatch_deferred", "monitor_replaced"])("does not claim success for a skipped monitor check: %s", async (reason) => {
+    mockIssueService.getById.mockResolvedValue({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId: "company-1", status: "blocked",
+      assigneeAgentId: "33333333-3333-4333-8333-333333333333", assigneeUserId: null,
+    });
+    mockHeartbeatService.triggerIssueMonitor.mockResolvedValueOnce({ outcome: "skipped", reason });
+    const res = await request(await createApp())
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/monitor/check-now").send({});
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ details: { code: "issue_monitor_check_deferred", reason } });
+    if (reason === "monitor_replaced") expect(res.body.error).toContain("monitor changed");
+    expect(res.body.ok).toBeUndefined();
   });
 
   it("lets a board user create a child issue with a scheduled monitor", async () => {

@@ -99,6 +99,7 @@ export function decideIssueWakeEligibility(input: IssueWakeEligibilityInput): Is
   }
 
   if (issue.status === "done" && input.isCompletedOnboardingHandoffWake === true) return { allowed: true };
+  if ((issue.status === "done" || issue.status === "cancelled") && input.reason === "goal_control") return { allowed: true };
   if (issue.status === "done" || issue.status === "cancelled") {
     return { allowed: false, reason: `issue_status_${issue.status}` };
   }
@@ -119,7 +120,8 @@ export function decideIssueWakeEligibility(input: IssueWakeEligibilityInput): Is
     wakeReason === "issue_continuation_needed" &&
     context?.mutation === "interaction" &&
     context?.interactionStatus === "accepted" &&
-    context?.interactionContinuationPolicy === "wake_assignee_on_accept" &&
+    (context?.interactionContinuationPolicy === "wake_assignee_on_accept" ||
+      context?.interactionContinuationPolicy === "wake_assignee") &&
     readNonEmptyString(context?.interactionId) !== null &&
     readNonEmptyString(context?.source) === "issue.interaction_continuation_recovery";
   const reviewPathRecoveryWake =
@@ -136,9 +138,27 @@ export function decideIssueWakeEligibility(input: IssueWakeEligibilityInput): Is
   // Restores the previous assignee's execution after a reassignment that
   // cancelled its run was rolled back; valid in any open status.
   const reassignmentRollbackWake = wakeReason === ISSUE_REASSIGNMENT_ROLLED_BACK_WAKE_REASON;
+  const manualMonitorWake =
+    input.source === "on_demand" &&
+    input.triggerDetail === "manual" &&
+    wakeReason === "issue_monitor_due" &&
+    issue.assigneeAgentId === agent.id;
+  // Fork: a system chat-completion delivery to the assignee is admitted on a blocked source issue.
+  const chatCompletionWake =
+    wakeReason === "chat_task_completed" &&
+    input.source === "automation" &&
+    input.triggerDetail === "system" &&
+    issue.assigneeAgentId === agent.id &&
+    Array.isArray(context?.chatCompletionDeliveryIds) &&
+    context.chatCompletionDeliveryIds.length > 0;
+  // Fork: a system children-completed wake resumes an assignee whose run blocked the parent on its children.
+  const childrenCompletedWake =
+    wakeReason === "issue_children_completed" &&
+    input.source === "automation" &&
+    issue.assigneeAgentId === agent.id;
   const blockedRecoveryWake =
     blockedSourceScopedRecoveryWake || resolvedDependencyWake || authorizedResumeControl || authorizedNativeStatusWake ||
-    reassignmentRollbackWake ||
+    reassignmentRollbackWake || manualMonitorWake || chatCompletionWake || childrenCompletedWake ||
     (input.isAuthorizedExecutionContinuation === true && issue.assigneeAgentId === agent.id);
   if (issue.status === "blocked" && !blockedRecoveryWake) {
     return { allowed: false, reason: "issue_status_blocked" };

@@ -3,7 +3,7 @@ import type * as GitHubExternalObjectProviderModule from "../services/github-ext
 import type { Db } from "@paperclipai/db";
 
 vi.mock("../services/github-external-object-provider.js", async (importOriginal) => {
-  const actual = await importOriginal<GitHubExternalObjectProviderModule>();
+  const actual = await importOriginal<typeof GitHubExternalObjectProviderModule>();
   return { ...actual, resolveCompanyGitHubToken: vi.fn() };
 });
 

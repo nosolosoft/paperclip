@@ -24,6 +24,7 @@ import {
   startEmbeddedPostgresTestDatabase,
   type EmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import type { ProjectQaIntegrationConfig } from "@paperclipai/shared";
 import type {
   PullRequestMergeDetails,
   PullRequestMergeDetailsResolver,
@@ -38,14 +39,14 @@ import {
 } from "../services/qa-merge-gate.js";
 import type { WakeupOptions } from "../services/heartbeat.js";
 import { qaIntegrationConfigDigest } from "../services/qa-integration-runner.js";
-import type * as GitHubExternalObjectProviderModule from "../services/github-external-object-provider.js";
+import * as GitHubExternalObjectProviderModule from "../services/github-external-object-provider.js";
 
 const { resolveCompanyGitHubTokenMock } = vi.hoisted(() => ({
   resolveCompanyGitHubTokenMock: vi.fn(async (): Promise<string | null> => null),
 }));
 
 vi.mock("../services/github-external-object-provider.js", async (importOriginal) => {
-  const actual = await importOriginal<GitHubExternalObjectProviderModule>();
+  const actual = await importOriginal<typeof GitHubExternalObjectProviderModule>();
   return { ...actual, resolveCompanyGitHubToken: resolveCompanyGitHubTokenMock };
 });
 
@@ -407,7 +408,7 @@ describeEmbeddedPostgres("qa merge gate sweep", () => {
     approverUserId: string; workProductId: string;
   };
 
-  async function enableIntegration(seeded: SeededApproval, integration: unknown = integrationConfig) {
+  async function enableIntegration(seeded: SeededApproval, integration: ProjectQaIntegrationConfig = integrationConfig) {
     await db.update(projects).set({ qaPolicy: {
       mode: "final", finalQaAgentId: seeded.qaAgentId,
       mergeApproverUserId: seeded.approverUserId, integration,
@@ -444,7 +445,7 @@ describeEmbeddedPostgres("qa merge gate sweep", () => {
     const original = await loadIssue(seeded.issueId);
     const issueId = randomUUID();
     const url = `https://github.com/example/repo/pull/${number}`;
-    const executionState = structuredClone(original!.executionState!);
+    const executionState: { qaEvidence?: { handoff?: { url?: string } } } = structuredClone(original!.executionState!);
     if (executionState.qaEvidence?.handoff) executionState.qaEvidence.handoff.url = url;
     await db.insert(issues).values({ ...original!, id: issueId, identifier: `GATE-${number}`,
       issueNumber: number, executionState });

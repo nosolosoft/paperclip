@@ -253,7 +253,7 @@ const support = await getEmbeddedPostgresTestSupport();
             },
             {
               name: "unrelated migration",
-              dedupe: { ...retired, migration: "0245_misty_nightshade" },
+              dedupe: { ...retired, migration: "0249_misty_nightshade" },
               error: oldLine,
             },
             { name: "array metadata", dedupe: [retired] },

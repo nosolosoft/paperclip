@@ -4729,9 +4729,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             allowBlockedSourceScopedRecoveryWake: issue.status === "blocked" && authorizedSourceScopedRecovery,
             isAuthorizedSourceScopedRecovery: authorizedSourceScopedRecovery,
             isCurrentReviewParticipant: Boolean(nativeReviewAssignment),
-            // A blocker can reach this point only after busy admission verified an explicit continuation or reconciliation,
-            // or when an authorized chat retry/saved-input resume carries its own authority.
-            isAuthorizedExecutionContinuation: Boolean(executionBlocker || explicitContinuationAuthorized || executionReconciliationWake || failedChatRetry || durableRequest?.resumeDeferred),
+            // These continuations carry host-verified authority, including bounded
+            // dependency interactions and blocker-stall wakes verified above.
+            isAuthorizedExecutionContinuation: Boolean(executionBlocker || explicitContinuationAuthorized || executionReconciliationWake || failedChatRetry || durableRequest?.resumeDeferred || blockedInteractionWake),
             isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
             isAuthorizedNativeStatusWake: Boolean(authorizedNativeStatusWake),
             isAuthorizedResumeControl: (reason === "issue_resumed" || (reason === "issue_tree_resumed" && enrichedContextSnapshot.source === "issue.tree_resume") || (reason === "task_retry" && Boolean(taskRetryActorId))) &&

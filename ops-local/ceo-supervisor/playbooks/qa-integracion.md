@@ -97,15 +97,19 @@ Clasifica cada punto:
 
 ## 7. Fallo reproducido dos veces
 
-1. Busca una tarea abierta con el mismo título (`GET $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues?q=Regresión de integración`). Si existe, coméntala con la evidencia nueva y no crees otra.
+1. Busca una tarea abierta con el mismo título (`GET $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues?q=Regresión de integración`). Si existe, coméntala con «Reproducida en lote <NSS del lote>, heads <repo@sha7, …>» y la evidencia nueva, y no crees otra.
 2. Si no existe: `POST $PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/issues` con
+   - `parentId`: `null` (obligatorio: si se omite, el servidor la cuelga de la tarea del lote);
    - `projectId`: Opptests `c3df15c9-cbed-49d8-be65-cb86c10ad589`, Periklos `2f89e115-d258-4529-ad40-391a01d5bc33`;
    - `assigneeAgentId`: Senior `700f7830-71cc-4b22-bd91-ecfd537a25da`;
    - `title`: «Regresión de integración: <qué>»;
-   - `description`: pasos, resultado esperado y obtenido, PR sospechosa (`<repo>#<N>`, NSS), heads del lote y evidencia;
+   - `description`: primera línea exactamente `Lote: <NSS del lote> · heads: <repo@sha7, …> · PR sospechosa: <repo>#<N> (<NSS>)`; después pasos, resultado esperado y obtenido, y evidencia;
    - `status`: `todo`.
-3. Si la asignación da 403 o 422: créala sin assignee y menciónala en la Decisión.
-4. Un fallo reproducido implica veredicto `ROJO`.
+   Comprueba con `GET $PAPERCLIP_API_URL/api/issues/<nueva>` que `parentId` es `null`; si no, `PATCH {"parentId": null}`.
+3. Si la asignación da 403 o 422: créala sin assignee (también con `parentId: null`) y menciónala en la Decisión.
+4. En ambos casos comenta en la tarea del lote «Regresión: <NSS de la regresión>» y lístala en el informe (sección 8) y en el `body` de la Decisión (sección 9).
+5. Nunca enlaces la regresión al lote con `parentId` ni `blockedByIssueIds`, y no cambies el status del lote por ella: el bloqueo del despliegue es el veredicto `ROJO` de la Decisión.
+6. Un fallo reproducido implica veredicto `ROJO`.
 
 ## 8. Documento `informe`
 
@@ -162,7 +166,7 @@ Respuestas: 201 creada; 409 por reutilizar `idempotencyKey` con otro contenido (
 ## 11. Fallos del propietario
 
 Cuando el último comentario del propietario en la tarea del lote describe fallos que ha encontrado:
-1. Por cada fallo, crea (o comenta, si ya existe) la tarea de regresión de la sección 7 con su texto como evidencia.
+1. Por cada fallo, crea (o comenta, si ya existe) la tarea de regresión de la sección 7, con las mismas reglas (`parentId: null`, línea `Lote:`, enlaces en el lote), con su texto como evidencia.
 2. Comenta en la tarea del lote qué tareas creaste.
 3. `PATCH` de la tarea del lote: a `blocked` si hay una Decisión `iqa.post_deploy` abierta (sección 12), si no a `done`. No crees Decisión nueva.
 

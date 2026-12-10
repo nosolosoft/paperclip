@@ -190,6 +190,29 @@ class Fire(unittest.TestCase):
         self.assertEqual(s.decide_fire(self.standing(status='in_review'), 1, None, now), 'stuck:status_in_review')
         self.assertEqual(s.decide_fire(self.standing(status='backlog'), 1, None, now), 'stuck:status_backlog')
 
+    def test_parked_wake_without_run_is_stuck(self):
+        # 2026-12-10, NSS-999: el aviso del detector quedó aparcado tras una retención de ejecución, sin run.
+        # Contaba como «vivo», así que la ruta de merges esperó 5 h sin marcarse atascada.
+        now = 10 * 86400 + 3600.0
+        fire = dict(at=now - 900, noRun=1, counted=True)
+        parked = self.standing(route='merge', status='todo', live=True, parkedWakeAt=now - 900,
+                               lastWake=dict(status='skipped', reason='execution_reconciliation_required', at=now - 200))
+        self.assertEqual(s.decide_fire(parked, 2, fire, now), 'stuck:wake_parked_no_run (execution_reconciliation_required)')
+        self.assertEqual(s.decide_fire(dict(parked, lastWake=None), 2, fire, now), 'stuck:wake_parked_no_run')
+        # recién aparcado (promoción normal al acabar un run): sigue siendo espera
+        self.assertEqual(s.decide_fire(dict(parked, parkedWakeAt=now - 60), 2, fire, now), 'wait')
+        # aviso diferido detrás de un run en marcha: el snapshot no rellena `parkedWakeAt`
+        self.assertEqual(s.decide_fire(dict(parked, parkedWakeAt=None), 2, fire, now), 'wait')
+        # sin señales pendientes no hay nada atascado
+        self.assertEqual(s.decide_fire(parked, 0, fire, now), 'wait')
+
+    def test_wake_skipped_by_done_rest_is_not_stuck(self):
+        # 2026-12-10, NSS-1000: un reintento en cola se canceló porque la tarea permanente volvió a `done` (su reposo).
+        # El detector lo tomó por atasco y dejó de avisar al CEO hasta el cambio de día UTC.
+        now = 10 * 86400 + 3600.0
+        st = self.standing(lastWake=dict(status='skipped', reason='issue_terminal_status', at=now - 590))
+        self.assertEqual(s.decide_fire(st, 1, dict(at=now - 600), now), 'fire')
+
     def test_self_heal_unassigned_standing(self):
         now = 10 * 86400 + 3600.0
         un = self.standing(assignedToCeo=False, unassigned=True)

@@ -37,6 +37,8 @@ PENDING_LIMIT = {'unblock': 6, 'merge': 2}
 STATE_STALE_MIN = 10
 NO_RUN_WAIT_SEC = 300
 NO_RUN_MAX = 2
+# Avisos saltados que no impiden despertar al CEO: la tarea permanente estaba en su reposo `done` y el disparo la reabre.
+BENIGN_SKIP_REASONS = ('issue_status_done', 'issue_terminal_status')
 RETURN_MAX_24H = 6
 DISPATCH_MAX = 3  # disparos sin ack antes de dejar de insistir (pasa a unattended/ceo_timeout)
 TOMBSTONE_SEC = 1800  # una clave borrada sigue aceptando `ack` este tiempo
@@ -252,15 +254,24 @@ def snapshot(cfg, watch_ids=()):
                      from issues where company_id='{co}' and id='{sid}'""")
         status, assignee, hidden = (rows[0][0], rows[0][1], rows[0][2] == 't') if rows else (None, '', False)
         no_user = bool(rows) and rows[0][3] == 't'
-        wake = q(f"""select status, coalesce(reason,''), extract(epoch from created_at)::bigint
-                     from agent_wakeup_requests where company_id='{co}' and agent_id='{ceo}' and payload->>'issueId'='{sid}'
-                     order by created_at desc limit 1""")
+        # Un aviso `skipped` cuyo run canceló una puerta de Paperclip conserva en `reason` el motivo con que se pidió;
+        # el motivo real del salto es el `error_code` de ese run.
+        wake = q(f"""select w.status, coalesce(case when w.status='skipped' then r.error_code end, w.reason, ''),
+                            extract(epoch from w.created_at)::bigint
+                     from agent_wakeup_requests w left join heartbeat_runs r on r.id=w.run_id
+                     where w.company_id='{co}' and w.agent_id='{ceo}' and w.payload->>'issueId'='{sid}'
+                     order by w.created_at desc limit 1""")
+        parked = q(f"""select extract(epoch from min(created_at))::bigint from agent_wakeup_requests
+                       where company_id='{co}' and agent_id='{ceo}' and payload->>'issueId'='{sid}' and status in {PENDING_WAKE}
+                         and not exists (select 1 from heartbeat_runs where company_id='{co}' and status in {ACTIVE_RUN}
+                                         and (issue_id::text='{sid}' or context_snapshot->>'issueId'='{sid}'))""")
         run = q(f"""select max(extract(epoch from created_at))::bigint from heartbeat_runs
                     where company_id='{co}' and agent_id='{ceo}' and (issue_id::text='{sid}' or context_snapshot->>'issueId'='{sid}')""")
         standing[route] = dict(route=route, id=sid, identifier=sc.get('identifier', ''), status=status, live=sid in busy,
                                assignedToCeo=(assignee == ceo), hidden=hidden, unassigned=(assignee == '' and no_user),
                                lastWake=(dict(status=wake[0][0], reason=wake[0][1], at=int(wake[0][2])) if wake else None),
-                               lastRunAt=(int(run[0][0]) if run and run[0][0] else None))
+                               lastRunAt=(int(run[0][0]) if run and run[0][0] else None),
+                               parkedWakeAt=(int(parked[0][0]) if parked and parked[0][0] else None))
 
     cfg_revs = int(q(f"""select count(*) from agent_config_revisions where company_id='{co}'
                          and created_by_agent_id is not null and created_at > now() - interval '24 hours'""")[0][0])
@@ -456,12 +467,19 @@ FIREABLE = ('done', 'blocked', 'todo', 'in_progress')
 
 
 def decide_fire(standing, pending_count, last_fire, now):
-    """standing: {route,status,live,assignedToCeo,hidden,lastWake{status,reason,at},lastRunAt}; last_fire: {at,noRun} o None.
+    """standing: {route,status,live,assignedToCeo,hidden,lastWake{status,reason,at},lastRunAt,parkedWakeAt}; last_fire: {at,noRun} o None.
     Devuelve 'fire', 'wait' o 'stuck:<motivo>'."""
     if pending_count <= 0:
         return 'wait'
     if standing['status'] == 'cancelled':
         return 'stuck:cancelled'
+    lw = standing.get('lastWake')
+    # Aviso pendiente sin run desde hace rato: aparcado tras una retención de ejecución. Marca la tarea como
+    # «viva», pero nada lo va a arrancar hasta que el board resuelva la retención.
+    pw = standing.get('parkedWakeAt')
+    if pw and now - pw >= NO_RUN_WAIT_SEC:
+        why = lw['reason'] if lw and lw['status'] == 'skipped' and lw.get('reason') else None
+        return 'stuck:wake_parked_no_run' + (f' ({why})' if why else '')
     if standing['live']:
         return 'wait'
     if not standing.get('assignedToCeo', True) and not standing.get('unassigned'):
@@ -470,12 +488,11 @@ def decide_fire(standing, pending_count, last_fire, now):
         return 'stuck:hidden'
     if standing['status'] not in FIREABLE:
         return f"stuck:status_{standing['status']}"
-    lw = standing.get('lastWake')
     fat = int(last_fire['at']) if last_fire else 0   # los epochs de BD van truncados al segundo
-    # issue_status_done: wake de continuación de una Decisión sobre la tarea permanente
-    # cerrada; no bloquea al CEO, el disparo del detector la reabre.
+    # BENIGN_SKIP_REASONS: avisos saltados porque la tarea permanente estaba cerrada (continuación de una
+    # Decisión, reintento en cola); no bloquean al CEO, el disparo del detector la reabre.
     if (last_fire and lw and lw['at'] >= fat and lw['status'] == 'skipped'
-            and lw.get('reason') != 'issue_status_done'
+            and lw.get('reason') not in BENIGN_SKIP_REASONS
             and int(lw['at'] // 86400) == int(now // 86400)):
         return f"stuck:{lw['reason'] or 'wake_skipped'}"
     if (last_fire and last_fire.get('noRun', 0) >= NO_RUN_MAX

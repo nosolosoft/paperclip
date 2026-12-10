@@ -187,7 +187,7 @@ def snapshot(cfg, watch_ids=()):
     issues = {}
     for r in q(f"""
         select i.identifier, i.id::text, i.project_id::text, i.status, coalesce(i.assignee_agent_id::text,''),
-               coalesce(i.assignee_user_id,''), replace(left(i.title,90), E'\\n',' '),
+               coalesce(i.assignee_user_id,''), replace(i.title, E'\\n',' '),
                coalesce(i.execution_state->>'currentStageType',''), coalesce(i.execution_state->>'qaVerdict',''),
                coalesce(i.execution_state->'returnAssignee'->>'agentId',''),
                coalesce((select string_agg(h->>'headSha', ',' order by h->>'headSha')
@@ -204,7 +204,9 @@ def snapshot(cfg, watch_ids=()):
         where i.company_id='{co}' and i.project_id in ({sql_ids(projects)})
           and i.status in ('todo','in_progress','in_review','blocked') and i.hidden_at is null"""):
         ident, iid, pid, status, agent, user, title, stage, verdict, ret, heads, urls = r
-        issues[iid] = dict(identifier=ident, id=iid, project=pid, status=status, agent=agent, user=user, title=title,
+        # Truncate here, not with left() in SQL: the embedded DB is SQL_ASCII, where left() counts bytes and can
+        # split a UTF-8 character, which makes psql's output undecodable and every pass fail.
+        issues[iid] = dict(identifier=ident, id=iid, project=pid, status=status, agent=agent, user=user, title=title[:90],
                            stage=stage, verdict=verdict, returnAgent=ret,
                            heads=[h for h in heads.split(',') if h], urls=[u for u in urls.split(',') if u])
     standing_cfg = {r: (cfg.get('standingIssues') or {}).get(r) or {} for r in ROUTES}

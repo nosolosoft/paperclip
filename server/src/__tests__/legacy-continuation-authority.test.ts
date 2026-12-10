@@ -279,6 +279,39 @@ describe("legacy continuation persisted authority", () => {
     expect((await f.runs()).find(r => r.id === second.id)).toMatchObject({ status: "cancelled", errorCode: "issue_disposition_repair_superseded" });
   });
 
+  // Fork (2026-12-10, NSS-999): the next wake treated this never-started run as an interrupted execution and
+  // parked the task behind a board-owned reconciliation hold, which stopped every later wake for hours.
+  it("does not hold the task for a superseded disposition repair that never started", async () => {
+    const f = await fixture();
+    await f.createRecovery().reconcileLegacyContinuation(f.runId);
+    const first = (await f.runs()).find(r => r.id !== f.runId)!;
+    await f.finish(first);
+    await f.createRecovery().reconcileLegacyContinuation(first.id);
+    const second = (await f.runs()).find(r => r.status === "scheduled_retry")!;
+    const context = structuredClone(second.contextSnapshot!) as Record<string, any>;
+    context.legacyDispositionEpisode.id = randomUUID();
+    await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, second.id));
+    await heartbeatService(db).promoteDueScheduledRetries(new Date(second.scheduledRetryAt!.getTime() + 1));
+    const superseded = (await f.runs()).find(r => r.id === second.id)!;
+    expect(superseded).toMatchObject({ status: "cancelled", errorCode: "issue_disposition_repair_superseded", startedAt: null });
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, superseded)).toBe(false);
+    await terminalizeLegacyExecution({ db, run: superseded, status: "cancelled", fromStatuses: ["cancelled"], reconcileIfNeeded: true });
+    expect((await f.actions()).filter(action => action.cause === "legacy_execution_requires_reconciliation")).toHaveLength(0);
+    // A hold saved before this fix stops blocking too.
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", ownerType: "board",
+      fingerprint: `legacy-execution:${superseded.id}`, status: "resolved", outcome: "blocked", nextAction: "Reconcile",
+      evidence: { runId: superseded.id, automaticRecovery: { replay: "blocked" } } });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    // A run that shows any sign of having started keeps its hold.
+    const started = { ...superseded, startedAt: new Date() };
+    await db.update(heartbeatRuns).set({ startedAt: started.startedAt }).where(eq(heartbeatRuns.id, superseded.id));
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, started)).toBe(true);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+    // Later tests run a stranded-work sweep that is not company-scoped; do not leave this held task for it.
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+  });
+
   it("persists the source identity while the second repair waits to dispatch", async () => {
     const f = await fixture();
     await f.createRecovery().reconcileLegacyContinuation(f.runId);

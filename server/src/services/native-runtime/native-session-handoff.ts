@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
@@ -46,7 +46,12 @@ export function renderNativeSessionHandoff(input: {
   return render();
 }
 
-/** All reads are company/task scoped, row bounded and text bounded in SQL. */
+/**
+ * All reads are company/task scoped and row bounded. Text is bounded per
+ * character by renderNativeSessionHandoff, never in SQL: left()/right() count
+ * bytes in a SQL_ASCII database and can split a UTF-8 character, which fails
+ * the whole read with 22021.
+ */
 export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
   throughCommentId?: string | null;
@@ -67,11 +72,8 @@ export async function buildNativeSessionHandoff(input: {
   if (input.throughCommentId && !cutoff) return null;
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
     boundary ? sql`${date} > ${boundary.createdAt.toISOString()}::timestamptz` : undefined;
-  const excerpt = (body: SQL) => sql<string>`case when length(${body}) > ${ENTRY_MAX_CHARS}
-    then left(${body}, 2900) || ${"\n[content omitted]\n"} || right(${body}, 900) else ${body} end`;
   const commentFields = {
-    id: issueComments.id, body: excerpt(sql`${issueComments.body}`),
-    truncated: sql<boolean>`length(${issueComments.body}) > ${ENTRY_MAX_CHARS}`,
+    id: issueComments.id, body: issueComments.body,
     authorAgentId: issueComments.authorAgentId, sourceTrust: issueComments.sourceTrust,
     createdAt: issueComments.createdAt, origin: issueComments.origin,
   };
@@ -81,7 +83,7 @@ export async function buildNativeSessionHandoff(input: {
     cutoff ? sql`(${issueComments.createdAt}, ${issueComments.id}) <= (${cutoff.createdAt.toISOString()}::timestamptz, ${cutoff.id}::uuid)` : undefined);
   const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
     or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId}`)));
-  const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',
+  const runSummaryBody = sql<string>`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',
     case when ${heartbeatRuns.runtimeMode} = 'legacy' then coalesce(${heartbeatRuns.resultJson}->>'summary', ${heartbeatRuns.resultJson}->>'result') end,
     ${heartbeatRuns.nextAction}, '')`;
   const [origin, recent, decisions, replies, savedDocuments, runSummaries] = await Promise.all([
@@ -92,9 +94,8 @@ export async function buildNativeSessionHandoff(input: {
     // Only conversational summaries are history. Never replay a toolAction,
     // connection authorization payload, credentials, or approval as live authority.
     db.select({ id: issueThreadInteractions.id, kind: issueThreadInteractions.kind, status: issueThreadInteractions.status,
-      title: sql<string>`left(coalesce(${issueThreadInteractions.title}, ''), 256)`,
-      body: excerpt(sql`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`),
-      truncated: sql<boolean>`length(coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')) > ${ENTRY_MAX_CHARS}`,
+      title: sql<string>`coalesce(${issueThreadInteractions.title}, '')`,
+      body: sql<string>`coalesce(${issueThreadInteractions.result}->>'summaryMarkdown', ${issueThreadInteractions.summary}, '')`,
     }).from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
       eq(issueThreadInteractions.createdByAgentId, agentId), sql`${issueThreadInteractions.status} <> 'pending'`,
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
@@ -104,8 +105,7 @@ export async function buildNativeSessionHandoff(input: {
     )).orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)).limit(9),
     db.select({ id: sql<string>`${heartbeatRunEvents.id}::text`, runId: heartbeatRuns.id,
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
-      body: excerpt(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}'`),
-      truncated: sql<boolean>`length(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}') > ${ENTRY_MAX_CHARS}`,
+      body: sql<string>`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}'`,
     }).from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId), eq(heartbeatRuns.companyId, companyId)))
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRuns.agentId, agentId),
         runIssueScope, eq(heartbeatRunEvents.eventType, "item.completed"),
@@ -120,17 +120,15 @@ export async function buildNativeSessionHandoff(input: {
       // their body into fresh-history packets as another prompt instruction.
       body: sql<string>`case when ${issueDocuments.key} = 'workflow'
         then ${'Read this task\'s workflow instructions with read_document using key "workflow" before choosing the next phase.'}
-        else ${excerpt(sql`${documents.latestBody}`)} end`,
-      truncated: sql<boolean>`case when ${issueDocuments.key} = 'workflow' then false
-        else length(${documents.latestBody}) > ${ENTRY_MAX_CHARS} end`, sourceTrust: documents.sourceTrust,
+        else ${documents.latestBody} end`,
+      sourceTrust: documents.sourceTrust,
     }).from(issueDocuments).innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, companyId)))
       .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), lte(documents.updatedAt, input.before), afterBoundary(issueDocuments.createdAt),
         cutoff ? lte(documents.updatedAt, cutoff.createdAt) : undefined))
       .orderBy(sql`case when ${issueDocuments.key} = 'plan' then 0 else 1 end`, desc(documents.updatedAt)).limit(4),
     db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
-      body: excerpt(runSummaryBody),
-      truncated: sql<boolean>`length(${runSummaryBody}) > ${ENTRY_MAX_CHARS}`,
+      body: runSummaryBody,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope,
       lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
@@ -152,7 +150,7 @@ export async function buildNativeSessionHandoff(input: {
   };
   if (origin[0]) addComment(origin[0], "original_request");
   recent.slice(0, LIMIT).forEach(row => addComment(row, "message"));
-  decisions.slice(0, 8).forEach(row => entries.push({ ...row, kind: "resolved_interaction", interactionKind: row.kind }));
+  decisions.slice(0, 8).forEach(row => entries.push({ ...row, title: row.title.slice(0, 256), kind: "resolved_interaction", interactionKind: row.kind }));
   for (const row of replies.slice(0, 4)) {
     const { executionPolicy, ...entry } = row;
     const sourceTrust = historicalTrust(row.runId, executionPolicy);

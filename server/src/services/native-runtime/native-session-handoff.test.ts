@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { sql } from "drizzle-orm";
+import { agents, applyPendingMigrations, companies, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { buildNativeSessionHandoff, createNativeSessionHandoffLoader, NATIVE_HANDOFF_MAX_BYTES, renderNativeSessionHandoff } from "./native-session-handoff.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -192,5 +193,32 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(result).not.toContain("QUARANTINED RUN SUMMARY");
     expect(result).toContain("Quarantined low-trust output omitted");
     expect(result).toContain(runId);
+  });
+
+  it("survives a multi-byte character on the excerpt cut in a SQL_ASCII database", async () => {
+    // SQL_ASCII counts bytes: a byte cut through "→" used to fail the read with 22021.
+    // The database lives in this suite's cluster, which afterAll tears down.
+    const name = `handoff_ascii_${randomUUID().replaceAll("-", "")}`;
+    const url = new URL(database.connectionString);
+    url.pathname = `/${name}`;
+    await db.execute(sql.raw(`create database ${name} encoding 'SQL_ASCII' lc_collate 'C' lc_ctype 'C' template template0`));
+    await applyPendingMigrations(url.toString());
+    const ascii = createDb(url.toString());
+    const asciiIssueId = randomUUID(), documentId = randomUUID();
+    await ascii.insert(companies).values({ id: companyId, name: "Ascii", issuePrefix: "ASC" });
+    await ascii.insert(agents).values({ id: agentId, companyId, name: "Dickens", role: "general", adapterType: "paperclip_runner" });
+    await ascii.insert(issues).values({ id: asciiIssueId, companyId, title: "Task", status: "in_progress", assigneeAgentId: agentId });
+    await ascii.insert(documents).values({ id: documentId, companyId, latestBody: `${"a".repeat(2_899)}→${"b".repeat(2_000)}`, updatedAt: new Date(1_000) });
+    await ascii.insert(issueDocuments).values({ companyId, issueId: asciiIssueId, documentId, key: "qa-report", createdAt: new Date(1_000) });
+    await ascii.insert(issueThreadInteractions).values({ companyId, issueId: asciiIssueId, kind: "ask_user_questions", status: "answered",
+      createdByAgentId: agentId, createdAt: new Date(1_000), resolvedAt: new Date(2_000), title: `${"t".repeat(255)}→`,
+      payload: { version: 1, questions: [] }, result: { version: 1, summaryMarkdown: "Answered" } });
+    const result = await buildNativeSessionHandoff({ db: ascii, companyId, issueId: asciiIssueId, agentId, before: new Date(20_000) });
+    const packet = JSON.parse(result!.split("\n").at(-1)!);
+    expect(packet.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "document", key: "qa-report", truncated: true,
+        body: `${"a".repeat(2_899)}→\n[content omitted]\n${"b".repeat(900)}` }),
+      expect.objectContaining({ kind: "resolved_interaction", title: `${"t".repeat(255)}→` }),
+    ]));
   });
 });

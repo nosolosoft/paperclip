@@ -20,8 +20,8 @@ El wake por Decisión llega a tu tarea permanente: si el detector aún tiene se�
 
 1. Ejecuta `SUP pending --route unblock`. Las señales `decision` (van primero) se tratan antes que las demás, según la sección 0 (reclamar, aplicar si `executable`, `ack-decision`; si no es ejecutable: comentario con el motivo, `ceo.owner_action` solo si el propietario debe rehacer la elección, y `ack-decision --outcome noop`).
 2. Lee `mode`.
-3. Si no hay señales (`signals` vacío) o `mode` es `"observe"`: `PATCH` de tu tarea propia a `done` con el comentario «sin señales» o «modo observe» y termina. Sin más escrituras.
-4. Si el comando sale con código 3 (`detector parado`): comenta eso en tu tarea propia, ciérrala a `done` y termina.
+3. Si no hay señales (`signals` vacío) o `mode` es `"observe"`: deja tu tarea propia en reposo (sección 9.3) con el comentario «sin señales» o «modo observe» y termina. Sin más escrituras.
+4. Si el comando sale con código 3 (`detector parado`): deja tu tarea propia en reposo (sección 9.3) con ese comentario y termina.
 5. Si `remaining` > 0 tras tratar las señales devueltas, déjalas sin `ack`: el detector te volverá a despertar (como máximo 3 avisos por señal; después pasa a «sin atender» y deja de avisar).
 6. Código de salida 2 de `ack` sobre una señal en la que ya actuaste: es normal (el detector la cerró mientras actuabas, o la clave no estaba vigente). No reintentes ni escales por ello; el `ack` queda registrado igualmente.
 
@@ -123,7 +123,10 @@ Respuestas de la API: 201 creada; 409 por reutilizar `idempotencyKey` con otro c
 ## 9. Cierre
 
 1. `ack` de cada señal tratada.
-2. `PATCH` de tu tarea propia a `done` con el comentario: una tabla `tarea | causa | acción | resultado`.
+2. Deja tu tarea propia en reposo (9.3) con el comentario: una tabla `tarea | causa | acción | resultado`.
+3. Reposo: tu tarea propia (NSS-1000) ya no se cierra a `done`; queda en «Monitoring». `PATCH $PAPERCLIP_API_URL/api/issues/<id de tu tarea propia>` con
+   `{"status": "in_progress", "executionPolicy": {"monitor": {"nextCheckAt": "<ahora + 24 h, ISO UTC>", "notes": "Reposo de la tarea permanente; el detector la despierta antes si hay señales."}}, "comment": "<comentario>"}`.
+   Si responde 4xx, ciérrala a `done` como antes y anota el código en el comentario. Un despertar por ese monitor sin señales es normal: repite el reposo.
 
 ## 10. Plantillas
 

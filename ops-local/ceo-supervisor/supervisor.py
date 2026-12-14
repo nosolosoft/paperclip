@@ -221,7 +221,8 @@ def snapshot(cfg, watch_ids=()):
         union select payload->>'issueId' from agent_wakeup_requests where company_id='{co}' and status in {PENDING_WAKE}
         union select id::text from issues where company_id='{co}' and id in ({ids})
           and execution_state->'monitor'->>'status' = 'scheduled'
-          and (execution_state->'monitor'->>'nextCheckAt')::timestamptz > now() - interval '15 minutes'""") if r[0]}
+          and (execution_state->'monitor'->>'nextCheckAt')::timestamptz > now() - interval '15 minutes'
+          and id not in ({sql_ids(standing_ids) if standing_ids else "null"})""") if r[0]}
 
     blockers = {}
     for blocked, ident, bstatus in q(f"""

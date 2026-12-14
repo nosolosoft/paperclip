@@ -3522,6 +3522,13 @@
       "when": 1795048062306,
       "tag": "0504_numerous_whizzer",
       "breakpoints": true
+    },
+    {
+      "idx": 505,
+      "version": "7",
+      "when": 1797264993456,
+      "tag": "0505_white_kulan_gath",
+      "breakpoints": true
     }
   ]
 }

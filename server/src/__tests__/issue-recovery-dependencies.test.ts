@@ -72,7 +72,10 @@ describeIssueRecovery("issue recovery production producers and dependencies", ()
     expect(actions[0]).toMatchObject({ status: "active", attemptCount: 2, fingerprint: input.fingerprint });
     for (const result of results) if (result.status === "fulfilled") expect(result.value.id).toBe(actions[0].id);
   });
-  it("settles saved disposition debt on its original real-clock timers before measuring idle", async () => {
+  // Fork (NSS-1156, owner decision 2026-12-14): a blocked legacy Engineer issue whose dependencies resolve keeps its
+  // recorded disposition and gets no automatic scheduled retry; upstream 1202 schedules one. The CEO detector
+  // handles these blocked issues, and an automatic retry would wake agents still waiting on an external condition.
+  it("does not schedule a retry for saved disposition debt once its dependencies resolve", async () => {
     const f = await fixture();
     const blocker = await issueService(state.db).create(f.companyId, { title: "Saved debt blocker", status: "todo" });
     const issue = await issueService(state.db).create(f.companyId, { title: "Saved disposition debt", status: "blocked",
@@ -80,14 +83,10 @@ describeIssueRecovery("issue recovery production producers and dependencies", ()
     await start(); await compete();
     await issueService(state.db).update(blocker.id, { status: "done" });
     await completed(issue.id);
-    let retryId: string | undefined;
-    await vi.waitFor(async () => {
-      const [retry] = await state.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.status, "scheduled_retry"),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`));
-      expect(retry).toBeDefined(); retryId = retry!.id;
-    }, { timeout: 40_000 });
     await finish(issue.id); await quiet();
-    expect((await state.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retryId!)))[0].status).toBe("cancelled");
+    const retries = await state.db.select().from(heartbeatRuns).where(and(
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`, sql`${heartbeatRuns.scheduledRetryAt} is not null`));
+    expect(retries).toHaveLength(0);
   }, 120_000);
 
 });

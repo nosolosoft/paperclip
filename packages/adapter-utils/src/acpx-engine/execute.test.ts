@@ -513,6 +513,33 @@ describe("shared ACPX engine runtime behavior", () => {
     const resaved = await fs.readFile(file, "utf8");
     for (const value of ["first-fixture-credential", "legacy-fixture-credential", "rotated-fixture-credential"]) expect(resaved).not.toContain(value);
   });
+  it("starts a new provider session instead of reloading the saved acpx record when a fresh session is requested", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const config = { agent: "custom", agentCommand: "node ./fake-acp.js", cwd: root, stateDir };
+    const first = await runExecutor(config);
+    const sessionKey = first.result.sessionParams?.sessionKey as string;
+    const saved = (): AcpSessionRecord => ({
+      schema: "acpx.session.v1", acpxRecordId: sessionKey, acpSessionId: "weeks-old-session",
+      agentCommand: "node ./fake-acp.js", cwd: root, name: sessionKey, createdAt: "2026-12-04T00:00:00.000Z",
+      lastUsedAt: "2026-12-16T00:00:00.000Z", lastSeq: 0, closed: true,
+      eventLog: { active_path: path.join(stateDir, "old.jsonl"), segment_count: 1, max_segment_bytes: 1024, max_segments: 2 },
+      messages: [], updated_at: "2026-12-16T00:00:00.000Z", cumulative_token_usage: {}, request_token_usage: {},
+      acpx: {},
+    });
+    const store = createRuntimeStore({ stateDir });
+
+    await store.save(saved());
+    const ordinary = await runExecutor(config, { runtime: { sessionParams: first.result.sessionParams } });
+    expect(ordinary.sessionInputs[0]).toMatchObject({ sessionKey });
+    expect((await store.load(sessionKey))?.acpx?.reset_on_next_ensure).not.toBe(true);
+
+    const fresh = await runExecutor(config, { context: { forceFreshSession: true } });
+    expect(fresh.sessionInputs[0]).toMatchObject({ sessionKey });
+    expect(fresh.sessionInputs[0]).not.toHaveProperty("resumeSessionId", "weeks-old-session");
+    expect((await store.load(sessionKey))?.acpx?.reset_on_next_ensure).toBe(true);
+    expect(fresh.logs.map((entry) => entry.text).join("")).toContain('retired saved ACPX session "weeks-old-session"');
+  });
   it.each(["claude", "codex", "gemini", "kimi", "custom"])("defaults the legacy %s engine to full auto on fresh and resumed runs", async (agent) => {
     const root = await makeTempRoot();
     const config = {

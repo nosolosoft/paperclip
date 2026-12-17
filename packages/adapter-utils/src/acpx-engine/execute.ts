@@ -114,6 +114,7 @@ import {
   type AcpRuntimeTurnResult,
   type AcpRuntimeUsageBreakdown,
   type AcpRuntimeUsageCost,
+  type AcpSessionStore,
 } from "acpx/runtime";
 import {
   ACP_TOOL_KINDS,
@@ -132,6 +133,7 @@ import {
   DEFAULT_ACP_ENGINE_TIMEOUT_SEC,
   DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS,
 } from "./constants.js";
+import { applyContinuationHistoryBudget } from "./continuation-history-budget.js";
 import type {
   AcpRunContext,
   AcquiredRunResources,
@@ -1506,6 +1508,13 @@ async function prepareGeminiSkillRuntime(input: {
 
 function normalizeMode(config: Record<string, unknown>): "persistent" | "oneshot" {
   return asString(config.mode, DEFAULT_ACP_ENGINE_MODE) === "oneshot" ? "oneshot" : "persistent";
+}
+
+async function markPersistedSessionForReset(store: AcpSessionStore, sessionKey: string): Promise<string | null> {
+  const record = await store.load(sessionKey);
+  if (!record || record.acpx?.reset_on_next_ensure === true) return null;
+  await store.save({ ...record, acpx: { ...record.acpx, reset_on_next_ensure: true } });
+  return record.acpSessionId ?? null;
 }
 
 function normalizePermissionMode(config: Record<string, unknown>): "approve-all" | "approve-reads" | "deny-all" {
@@ -3300,7 +3309,8 @@ async function buildPrompt(ctx: AdapterExecutionContext, resumedSession: boolean
       ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
       : "";
   await hydrateFreshSessionHandoff(ctx, { resumedSession });
-  const { taskContextNote, wakePrompt } = selectPaperclipPromptSections(context, { resumedSession, includeCommunicationGuidance: false });
+  const promptContext = applyContinuationHistoryBudget(context, asNumber(config.continuationHistoryMaxBytes, 0));
+  const { taskContextNote, wakePrompt } = selectPaperclipPromptSections(promptContext, { resumedSession, includeCommunicationGuidance: false });
   const externalChatTurn = isPaperclipExternalChatTurn(context.paperclipWake);
   const shouldUseResumeDeltaPrompt = resumedSession && wakePrompt.length > 0;
   const promptInstructionsPrefix = shouldUseResumeDeltaPrompt ? "" : instructionsPrefix;
@@ -4628,7 +4638,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         await hostStore.evictIdle(now());
 
         const previousParams = parseObject(ctx.runtime.sessionParams);
-        const canResume = isCompatibleSession(previousParams, prepared);
+        const forceFreshSession = ctx.context.forceFreshSession === true && prepared.mode === "persistent";
+        // A warm handle for this key would keep the old conversation alive too.
+        if (forceFreshSession) await hostStore.discard(prepared.sessionKey);
+        const canResume = !forceFreshSession && isCompatibleSession(previousParams, prepared);
         const resumeSessionId = canResume ? asString(previousParams.acpSessionId, "") || undefined : undefined;
         // Borrow the warm entry without removing it, so an overlapping run of the
         // same session still sees it. The borrow clears the entry's idle timer, so
@@ -4670,6 +4683,19 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // Resume with this run's launch environment; keep it out of the saved
         // conversation record without mutating the live runtime's options.
         const runtimeStore = createEphemeralSessionEnvironmentStore(persistedRuntimeStore, prepared.env);
+        // Fork: a requested fresh session must not silently resume the saved acpx
+        // record. Paperclip drops its own session params, but a persistent acpx
+        // record keyed by the same sessionKey (issue + config fingerprint) would
+        // otherwise be reloaded, so a standing issue kept one OMP conversation
+        // alive for weeks. acpx's own `reset_on_next_ensure` flag makes the next
+        // ensureSession create a new provider session; the old provider session
+        // transcript stays on disk.
+        if (forceFreshSession) {
+          const retiredSessionId = await markPersistedSessionForReset(persistedRuntimeStore, prepared.sessionKey);
+          if (retiredSessionId) {
+            await ctx.onLog("stdout", `[paperclip] Fresh session requested; retired saved ACPX session "${retiredSessionId}".\n`);
+          }
+        }
         const launchSink = processIdentitySink;
         const runtimeOptions: PaperclipAcpRuntimeOptions = {
           cwd: prepared.cwd,

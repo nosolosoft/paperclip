@@ -61,6 +61,12 @@ CAPS = ('unblock', 'merge', 'return', 'cancelRun', 'decisionApply')
 SECRET_KEY_RE = re.compile(r'(?i)TOKEN|KEY|SECRET')
 RETURN_STUCK_HOURS = 24
 DECISION_UNAPPLIED_MIN = 30
+WAIT_CAUSES = ('run_timeout_waiting', 'lock_wait', 'long_run_hung')  # un noop con estas causas (y recheck) es una espera real
+WAIT_NOTE_RE = re.compile(r'(?i)run vivo|live run|ci pend|check pend|checks pend')
+WAIT_BACKOFF_MIN = (15, 30, 60, 120)  # espera por clave: 1.ª, 2.ª, 3.ª, 4.ª+ espera seguida sin cambio observable
+FAIL_BACKOFF = dict(threshold=2, baseMin=30, capMin=120)  # fallos de run seguidos de una ruta -> pausa exponencial
+DIRECT_MERGE_MODES = ('off', 'shadow', 'on')
+DIRECT_MERGE_MAX_PASS = 3
 APPROVAL_MAX_AGE = 72 * 3600
 PATCH_FIELDS = ('status', 'assigneeAgentId', 'comment', 'unblockDescriptor')
 ACTION_FIELDS = ('issueId', 'patch', 'expect')
@@ -268,11 +274,19 @@ def snapshot(cfg, watch_ids=()):
                                          and (issue_id::text='{sid}' or context_snapshot->>'issueId'='{sid}'))""")
         run = q(f"""select max(extract(epoch from created_at))::bigint from heartbeat_runs
                     where company_id='{co}' and agent_id='{ceo}' and (issue_id::text='{sid}' or context_snapshot->>'issueId'='{sid}')""")
+        runs = []
+        for r in q(f"""select id::text, status, coalesce(error_code,''), extract(epoch from created_at)::bigint,
+                              coalesce(extract(epoch from finished_at)::bigint,0), coalesce(usage_json->>'inputTokens','')
+                       from heartbeat_runs where company_id='{co}' and agent_id='{ceo}' and status not in {ACTIVE_RUN}
+                         and (issue_id::text='{sid}' or context_snapshot->>'issueId'='{sid}')
+                       order by created_at desc limit 8"""):
+            runs.append(dict(id=r[0], status=r[1], errorCode=r[2] or None, createdAt=int(r[3]), finishedAt=int(r[4]) or None,
+                             tokens=int(r[5]) if r[5].isdigit() else None))
         standing[route] = dict(route=route, id=sid, identifier=sc.get('identifier', ''), status=status, live=sid in busy,
                                assignedToCeo=(assignee == ceo), hidden=hidden, unassigned=(assignee == '' and no_user),
                                lastWake=(dict(status=wake[0][0], reason=wake[0][1], at=int(wake[0][2])) if wake else None),
                                lastRunAt=(int(run[0][0]) if run and run[0][0] else None),
-                               parkedWakeAt=(int(parked[0][0]) if parked and parked[0][0] else None))
+                               parkedWakeAt=(int(parked[0][0]) if parked and parked[0][0] else None), runs=runs)
 
     cfg_revs = int(q(f"""select count(*) from agent_config_revisions where company_id='{co}'
                          and created_by_agent_id is not null and created_at > now() - interval '24 hours'""")[0][0])
@@ -306,9 +320,14 @@ def snapshot(cfg, watch_ids=()):
                  where d.company_id='{co}' and d.origin_agent_id='{ceo}'
                    and (d.rule_key='ceo.owner_action' or (d.rule_key='ceo.merge_approval' and d.chosen_option_id in ('merge','merge_tasks')))
                    and d.status='decided' and d.decided_at is not null and d.decided_at > now() - interval '7 days'""")]
+    # último run no-CEO terminado por tarea: parte de la huella observable de una espera (B2)
+    last_runs = {r[0]: f'{r[1]}:{r[2]}' for r in q(f"""select distinct on (iid) iid, id::text, status from (
+        select coalesce(issue_id::text, context_snapshot->>'issueId') as iid, id, status, created_at from heartbeat_runs
+        where company_id='{co}' and agent_id<>'{ceo}' and status not in {ACTIVE_RUN}
+          and coalesce(issue_id::text, context_snapshot->>'issueId') in ({ids})) x order by iid, created_at desc""") if r[0]}
     return dict(issues=issues, busy=busy, blockers=blockers, interactions=interactions, longRuns=long_runs,
                 mergeEpoch=merge_epoch, standing=standing, configRevs=cfg_revs, qaWatch=qa_watch,
-                ceoEnvKeys=env_keys, decided=decided)
+                ceoEnvKeys=env_keys, decided=decided, lastRuns=last_runs)
 
 
 # ---------------------------------------------------------------- señales (puro)
@@ -406,6 +425,8 @@ def compute_signals(snap, state, now, cfg, acks=()):
                           project=(cfg.get('projects') or {}).get(i.get('project'), i.get('project')),
                           status=i.get('status'), title=i.get('title'), assigneeAgentId=i.get('agent') or None,
                           detail=dict(decisionId=did, ruleKey=rule, decidedAt=_at), dueDelay=0))
+    for c in cands:
+        c['fp'] = issue_fp(snap, c['issueId']) if c.get('issueId') else None
     return cands
 
 
@@ -415,7 +436,7 @@ def _reset_dispatch(e):
     e['dispatchCount'] = 0
 
 
-def apply_lifecycle(state, cands, acks, now, mode):
+def apply_lifecycle(state, cands, acks, now, mode, cfg=None):
     old = state.get('signals') or {}
     new = {}
     for c in cands:
@@ -432,6 +453,7 @@ def apply_lifecycle(state, cands, acks, now, mode):
             e['dispatchCount'] = 1 if e['firstDispatchedAt'] else 0
         for f in ('identifier', 'project', 'status', 'title', 'assigneeAgentId', 'detail'):
             e[f] = c[f]
+        e['fp'] = c.get('fp')
         new[c['key']] = e
     # lápidas: claves que acaban de desaparecer siguen aceptando `ack` un rato (el CEO actúa y el detector las borra)
     tomb = {k: v for k, v in (state.get('tombstones') or {}).items() if v['until'] > now and k not in new}
@@ -439,9 +461,19 @@ def apply_lifecycle(state, cands, acks, now, mode):
         if k not in new:
             tomb[k] = dict(issueId=e['issueId'], kind=e['kind'], until=now + TOMBSTONE_SEC)
     state['tombstones'] = tomb
+    wait_on = (cfg or {}).get('waitSuppression', True)
     for e in new.values():
         a = e['ack']
-        if a and a.get('recheckAt') and a['recheckAt'] <= now:
+        if not a:
+            continue
+        if a.get('wait') and wait_on:
+            # espera real: solo se vuelve a avisar si cambia lo observable o vence el temporizador por clave
+            due = max(a.get('recheckAt') or 0, a.get('at', 0) + wait_backoff_sec(a.get('waitN', 1), cfg))
+            changed = a.get('fp') is not None and a['fp'] != e.get('fp')
+            if changed or due <= now:
+                e['ack'] = None
+                _reset_dispatch(e)
+        elif a.get('recheckAt') and a['recheckAt'] <= now:
             e['ack'] = None
             _reset_dispatch(e)
     if mode == 'act' and state.get('mode') != 'act':
@@ -520,6 +552,64 @@ def decision_unapplied_reason(e, now):
     """Señal `decision` ya avisada al CEO y aún sin ack-decision final: pasan DECISION_UNAPPLIED_MIN min desde el primer aviso o se agotan los avisos."""
     fd = e.get('firstDispatchedAt')
     return bool(e['ack'] is None and fd and (now - fd > DECISION_UNAPPLIED_MIN * 60 or e.get('dispatchCount', 0) >= DISPATCH_MAX))
+
+
+# ---------------------------------------------------------------- esperas por clave (B2) y pausa por fallos (B3), puros
+def issue_fp(snap, iid):
+    """Huella observable de una tarea: estado, asignación, etapa, veredicto, heads de PR, run vivo, último run y bloqueadores.
+    No incluye updatedAt: los comentarios del propio CEO lo mueven y reabrirían la espera en cada aviso."""
+    i = snap['issues'].get(iid)
+    if not i:
+        return None
+    bl = ';'.join(sorted(f'{a}:{b}' for a, b in snap['blockers'].get(iid, [])))
+    return '|'.join([i['status'], i['agent'], i['user'], i['stage'], i['verdict'], ','.join(i['heads']),
+                     'busy' if iid in snap['busy'] else 'idle', (snap.get('lastRuns') or {}).get(iid, ''), bl])
+
+
+def is_wait_ack(outcome, cause, recheck, note):
+    """noop con recheck y causa de espera (run vivo/timeout esperando, lock, run largo con actividad, CI pendiente)."""
+    if outcome != 'noop' or not recheck:
+        return False
+    return cause in WAIT_CAUSES or cause == 'merge_ready' or bool(cause == 'other' and WAIT_NOTE_RE.search(note or ''))
+
+
+def wait_backoff_sec(n, cfg=None):
+    seq = (cfg or {}).get('waitBackoffMin') or WAIT_BACKOFF_MIN
+    return seq[max(0, min(int(n or 1), len(seq)) - 1)] * 60
+
+
+def fail_backoff_sec(n, cfg=None):
+    c = dict(FAIL_BACKOFF, **((cfg or {}).get('failureBackoff') or {}))
+    if n < c['threshold']:
+        return 0
+    return min(c['capMin'], c['baseMin'] * 2 ** (n - c['threshold'])) * 60
+
+
+def run_failed(r):
+    return (r['status'] in ('failed', 'timed_out') or r.get('errorCode') == 'acpx_turn_failed'
+            or (r['status'] == 'succeeded' and r.get('tokens') == 0))
+
+
+def update_route_backoff(state, route, standing, now, cfg=None):
+    """Cuenta fallos seguidos de los runs del CEO en la tarea permanente de la ruta. Cancelados: neutros.
+    Un run correcto reinicia. `nextAt` = fin del último fallo + pausa exponencial."""
+    b = state.setdefault('backoff', {}).setdefault(route, dict(failures=0, seenAt=0, nextAt=0, lastError=None))
+    for r in sorted(standing.get('runs') or [], key=lambda r: r['createdAt']):
+        if r['createdAt'] <= b['seenAt']:
+            continue
+        b['seenAt'] = r['createdAt']
+        if run_failed(r):
+            b['failures'] += 1
+            b['lastError'] = r.get('errorCode') or r['status']
+            b['nextAt'] = (r.get('finishedAt') or r['createdAt']) + fail_backoff_sec(b['failures'], cfg)
+        elif r['status'] == 'succeeded':
+            b.update(failures=0, nextAt=0, lastError=None)
+    return b
+
+
+def backoff_active(b, now):
+    return b['nextAt'] > now
+
 
 
 # ---------------------------------------------------------------- vigilancia post-devolución (puro)
@@ -618,7 +708,8 @@ def build_unattended(state, mode, now, config_revs, cfg, config_problem):
 # ---------------------------------------------------------------- estado en disco
 def empty_state():
     return dict(signals={}, track=dict(idle={}, blockedSeen={}, free={}), fire={}, stuck={}, fireFailures={},
-                tokenExpiredMtime=None, mode=None, lastTickAt=None, tombstones={}, since={}, qaWatch={})
+                tokenExpiredMtime=None, mode=None, lastTickAt=None, tombstones={}, since={}, qaWatch={}, backoff={},
+                directMerge=dict(recent=[]))
 
 
 def load_state():
@@ -736,13 +827,25 @@ def fire_route(cfg, route, standing, pend, total=None):
 
 
 # ---------------------------------------------------------------- pasada
-def write_status(state, mode, unattended, now):
+def write_status(state, mode, unattended, now, cfg=None):
     pend = {r: len(pending_signals(state, r, now)) for r in ROUTES}
     status = dict(lastTickAt=iso(state['lastTickAt']), mode=mode, pending=pend, unattended=unattended)
+    notes = []
     heals = [t for t in state.get('selfHealAt') or [] if now - t < 86400]
     if heals:
-        status['notes'] = [dict(kind='self_heal', count=len(heals), lastAt=iso(max(heals)),
-                                note='tarea permanente reasignada al CEO tras desasignarla un job externo')]
+        notes.append(dict(kind='self_heal', count=len(heals), lastAt=iso(max(heals)),
+                          note='tarea permanente reasignada al CEO tras desasignarla un job externo'))
+    for route, b in sorted((state.get('backoff') or {}).items()):
+        if b.get('failures') and backoff_active(b, now):
+            notes.append(dict(kind='route_backoff', route=route, consecutiveFailures=b['failures'],
+                              nextFireAt=iso(b['nextAt']), lastError=b.get('lastError'),
+                              note='runs del CEO fallidos seguidos: el detector no vuelve a despertarlo hasta nextFireAt'))
+    recent = [r for r in (state.get('directMerge') or {}).get('recent', []) if now - r['at'] < 86400]
+    if recent:
+        notes.append(dict(kind='direct_merge', mode=direct_merge_mode(cfg or {}), recent=recent[-5:],
+                          note='merges aprobados por el propietario gestionados por el detector (shadow: solo registro)'))
+    if notes:
+        status['notes'] = notes
     atomic_write(sp('status.json'), status)
     return status
 
@@ -766,11 +869,14 @@ def run_pass(once=False):
     now = time.time()
     mode, problem = effective_mode(cfg, snap['standing'])
     actions = []
+    pend_by_route = {}
+    dm_mode = direct_merge_mode(cfg)
+    dm_todo = []
     with locked():
         state = load_state()
         acks = read_acks()
         cands = compute_signals(snap, state, now, cfg, acks)
-        apply_lifecycle(state, cands, acks, now, mode)
+        apply_lifecycle(state, cands, acks, now, mode, cfg)
         update_qa_watch(state, snap.get('qaWatch') or {}, now)
         state['secretKeys'] = sorted(k for k in snap.get('ceoEnvKeys') or [] if SECRET_KEY_RE.search(k))
         # (las decisiones decididas sin ack son señales `decision`: ver compute_signals)
@@ -786,19 +892,35 @@ def run_pass(once=False):
             standing = snap['standing'].get(route)
             if mode == 'observe' or standing is None:
                 continue
+            pend_by_route[route] = pend
             fire = state['fire'].get(route)
             update_fire_tracking(fire, standing, now)
+            bo = update_route_backoff(state, route, standing, now, cfg)
             d = decide_fire(standing, len(pend), fire, now)
             if d.startswith('stuck:'):
                 stuck[route] = d[6:]
-            elif d == 'fire' and state.get('tokenExpiredMtime') is None:
+            elif d == 'fire' and state.get('tokenExpiredMtime') is None and not backoff_active(bo, now):
                 actions.append((route, standing, pend[:PENDING_LIMIT[route]], len(pend)))
+        if dm_mode != 'off' and mode != 'observe':
+            dm_todo = [(k, e) for k, e in pending_signals(state, 'merge', now) if direct_merge_candidate(e, dm_mode)][:DIRECT_MERGE_MAX_PASS]
         state['stuck'] = stuck
         unattended = build_unattended(state, mode, now, snap['configRevs'], cfg, problem)
         save_state(state)
-        status = write_status(state, mode, unattended, now)
+        status = write_status(state, mode, unattended, now, cfg)
     if once:
         return status
+    if dm_todo:
+        handled = run_direct_merges(cfg, dm_mode, dm_todo, now)
+        if handled:
+            kept = []
+            for route, standing, pend, total in actions:
+                if route == 'merge':
+                    rest = [(k, e) for k, e in pend_by_route['merge'] if k not in handled]
+                    if not rest:
+                        continue
+                    pend, total = rest[:PENDING_LIMIT[route]], len(rest)
+                kept.append((route, standing, pend, total))
+            actions = kept
     results = [(route, [k for k, _ in pend], fire_route(cfg, route, standing, pend, total))
                for route, standing, pend, total in actions]
     healed = {route: (not standing.get('assignedToCeo', True) and bool(standing.get('unassigned')))
@@ -826,7 +948,7 @@ def run_pass(once=False):
                     log(f'fallo al despertar al CEO ({route}): HTTP {code}')
             unattended = build_unattended(state, mode, now, snap['configRevs'], cfg, problem)
             save_state(state)
-            status = write_status(state, mode, unattended, now)
+            status = write_status(state, mode, unattended, now, cfg)
     return status
 
 
@@ -963,6 +1085,17 @@ def cmd_ack(args):
         recheck = now + args.recheck_min * 60 if args.recheck_min else None
         if recheck:
             line['recheckAt'] = recheck
+        fp = e.get('fp') if e else None
+        if fp:
+            line['fp'] = fp
+        if is_wait_ack(args.outcome, args.cause, recheck, args.note):
+            n = 1  # esperas seguidas de esta clave sin cambio de huella: 15, 30, 60, 120 min
+            for a in reversed([x for x in read_acks() if x.get('type') == 'ack' and x.get('key') == args.key]):
+                if a.get('wait') and a.get('fp') == fp:
+                    n += 1
+                else:
+                    break
+            line['wait'], line['waitN'] = True, n
         if e is None and tomb is None:
             line['stale'] = True
             append_ack(line)
@@ -971,7 +1104,9 @@ def cmd_ack(args):
         append_ack(line)
         if e is not None:
             e['ack'] = dict(at=now, outcome=args.outcome, cause=args.cause, mode=st.get('mode'),
-                            **({'recheckAt': recheck} if recheck else {}))
+                            **({'recheckAt': recheck} if recheck else {}),
+                            **({'wait': True, 'waitN': line['waitN']} if line.get('wait') else {}),
+                            **({'fp': fp} if fp else {}))
             save_state(st)
     out({'ok': True, 'key': args.key, **({'note': 'señal ya cerrada por el detector; ack registrado'} if e is None else {})})
     return 0
@@ -1564,10 +1699,30 @@ def decision_view(row, final, claimed, cur, cap_ok):
                                                     and not (isinstance(action.get('expect'), dict) and 'status' in action['expect'])) else None)
 
 
+def decision_ack_state(acks):
+    """(final, reclamadas, reclamadas por el detector). Una línea `released` posterior anula la reclamación."""
+    final, claimed, mine = set(), set(), set()
+    for a in acks:
+        if a.get('type') != 'decision_ack':
+            continue
+        did, oc = a.get('decisionId'), a.get('outcome')
+        if oc in ('acted', 'noop'):
+            final.add(did)
+        elif oc == 'claimed':
+            claimed.add(did)
+            if a.get('note') == 'detector':
+                mine.add(did)
+            else:
+                mine.discard(did)
+        elif oc == 'released':
+            claimed.discard(did)
+            mine.discard(did)
+    return final, claimed, mine
+
+
 def decision_ack_sets():
-    lines = [a for a in read_acks() if a.get('type') == 'decision_ack']
-    return ({a['decisionId'] for a in lines if a.get('outcome') in ('acted', 'noop')},
-            {a['decisionId'] for a in lines if a.get('outcome') == 'claimed'})
+    final, claimed, _mine = decision_ack_state(read_acks())
+    return final, claimed
 
 
 def view_of(cfg, row, final, claimed, caps):
@@ -1681,6 +1836,152 @@ def cmd_report(args):
     ok = len(last20) == 20 and agree20 == 20
     print('CORTE: OK' if ok else f'CORTE: NO ({agree20}/20)')
     return 0
+
+
+# ---------------------------------------------------------------- merge directo de aprobaciones (B1)
+def direct_merge_mode(cfg):
+    v = (cfg or {}).get('directMerge', 'shadow')
+    return v if v in DIRECT_MERGE_MODES else 'off'
+
+
+def direct_merge_candidate(e, dm_mode='on'):
+    """Una vez por señal y modo: pasar de shadow a on la reevalúa; un fallback pasa al CEO y no se reintenta."""
+    return (e['kind'] == 'decision' and (e.get('detail') or {}).get('ruleKey') == 'ceo.merge_approval'
+            and (e.get('directMerge') or {}).get('mode') != dm_mode and not e.get('ack'))
+
+
+def direct_merge_precheck(repo, num, head):
+    """Solo lectura en GitHub. ('merged'|'ready', None) o ('fallback', motivo): lo que exige juicio lo decide el CEO."""
+    pr, err = view_pr(repo, str(num))
+    if err:
+        return 'fallback', ' '.join(x for x in err if x)
+    if pr.get('state') == 'MERGED':
+        return ('merged', None) if pr.get('headRefOid') == head else ('fallback', 'PR mergeada con otro head')
+    if pr.get('headRefOid') != head:
+        return 'fallback', f"el head de la PR cambió ({str(pr.get('headRefOid'))[:8]})"
+    if pr.get('state') != 'OPEN':
+        return 'fallback', f"la PR no está OPEN ({pr.get('state')})"
+    if pr.get('mergeable') != 'MERGEABLE':
+        return 'fallback', f"la PR no es MERGEABLE ({pr.get('mergeable')})"
+    if pr.get('mergeStateStatus') in ('DIRTY', 'DRAFT', 'BLOCKED', 'UNKNOWN'):
+        return 'fallback', f"mergeStateStatus {pr.get('mergeStateStatus')}"
+    prob = checks_problem(pr.get('statusCheckRollup'))
+    if prob:
+        return 'fallback', prob
+    return 'ready', None
+
+
+def _run_merge(identifier, head, did):
+    """cmd_merge en proceso con la salida capturada. Devuelve (rc, json|{})."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cmd_merge(argparse.Namespace(identifier=identifier, head=head, approved_decision=did, after=[]))
+    try:
+        return rc, json.loads(buf.getvalue().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return rc, {}
+
+
+def _decision_ack(cfg, did, outcome, note):
+    append_ack(dict(type='decision_ack', at=time.time(), mode=cfg.get('mode'), decisionId=did, outcome=outcome, note=note))
+
+
+def direct_merge_one(cfg, dm_mode, key, e, now):
+    """Un merge aprobado. Devuelve rec(outcome en merged|reconciled|would_*|fallback|skipped, reason)."""
+    did = e['detail']['decisionId']
+    rec = dict(at=now, key=key, decisionId=did, identifier=e.get('identifier'))
+    with locked():
+        final, claimed, mine = decision_ack_state(read_acks())
+    if did in final:
+        return dict(rec, outcome='skipped', reason='decisión ya registrada')
+    rows = decision_rows(cfg, did)
+    if not rows:
+        return dict(rec, outcome='fallback', reason='decisión no encontrada')
+    caps = effective_caps(cfg, load_state())
+    # en shadow solo se calcula lo que se haría: no hace falta la capacidad merge (modo act) para valorarlo
+    view = decision_view(rows[0], final, claimed - mine, None, bool(caps['merge']) or dm_mode == 'shadow')
+    act = view.get('action') or {}
+    if not view['executable']:
+        return dict(rec, outcome='fallback', reason=view['reason'])
+    if act.get('createTasks'):
+        return dict(rec, outcome='fallback', reason='merge_tasks: el CEO crea las tareas y el aviso')
+    ident, head, repo, num = act.get('identifier'), act.get('head'), act.get('repo'), act.get('pr')
+    if not (ident and head and repo and num and view.get('issueId')):
+        return dict(rec, outcome='fallback', reason='metadata de la aprobación incompleta')
+    rec['identifier'] = ident
+    state, why = direct_merge_precheck(repo, num, head)
+    if dm_mode == 'shadow':
+        would = {'ready': 'merge', 'merged': 'reconcile'}.get(state, f'fallback_ceo: {why}')
+        return dict(rec, outcome='would_' + would.split(':')[0], reason=why or would, would=would)
+    if state == 'fallback':
+        return dict(rec, outcome='fallback', reason=why)
+    if state == 'merged':
+        return direct_merge_reconcile(cfg, rec, did, view['issueId'], ident, head, repo, num)
+    with locked():
+        final, claimed, mine = decision_ack_state(read_acks())
+        if did in final or (did in claimed and did not in mine):
+            return dict(rec, outcome='skipped', reason='decisión ya registrada o reclamada por otro run')
+        _decision_ack(cfg, did, 'claimed', 'detector')
+    try:
+        rc, res = _run_merge(ident, head, did)
+    except Exception as exc:  # puede haberse mergeado igualmente: reconciliar antes de rendirse
+        st2, _ = direct_merge_precheck(repo, num, head)
+        if st2 == 'merged':
+            return direct_merge_reconcile(cfg, rec, did, view['issueId'], ident, head, repo, num)
+        with locked():
+            _decision_ack(cfg, did, 'released', 'detector: excepción')
+        return dict(rec, outcome='fallback', reason=f'excepción en merge: {exc.__class__.__name__}')
+    if rc in (0, 6):
+        with locked():
+            _decision_ack(cfg, did, 'acted', 'detector' + ('' if rc == 0 else ': merge escrito, puerta sin cerrar (exit 6)'))
+        return dict(rec, outcome='merged', reason=None, exitCode=rc)
+    with locked():
+        _decision_ack(cfg, did, 'released', f'detector: merge salió con {rc}')
+    return dict(rec, outcome='fallback', reason=str(res.get('error') or f'merge salió con {rc}'), exitCode=rc)
+
+
+def direct_merge_reconcile(cfg, rec, did, iid, ident, head, repo, num):
+    """La PR ya está MERGED en su head aprobado: registra lo que falte sin volver a mergear."""
+    with locked():
+        acks = read_acks()
+        if not any(a.get('type') == 'merge' and a.get('issueId') == iid and a.get('head') == head for a in acks):
+            append_ack(dict(type='merge', at=time.time(), mode=cfg.get('mode'), issueId=iid, identifier=ident, head=head,
+                            repo=repo, pr=int(num), approvalId=did, reconciled=True))
+        final, _c, _m = decision_ack_state(acks)
+        if did not in final:
+            _decision_ack(cfg, did, 'acted', 'detector: reconciliado, la PR ya estaba mergeada')
+    return dict(rec, outcome='reconciled', reason='la PR ya estaba mergeada en el head aprobado')
+
+
+def run_direct_merges(cfg, dm_mode, todo, now):
+    """Procesa aprobaciones de merge. Devuelve las claves resueltas aquí (el CEO no debe ser avisado por ellas)."""
+    handled = set()
+    for key, e in todo:
+        try:
+            rec = direct_merge_one(cfg, dm_mode, key, e, now)
+        except Exception as exc:  # BD/gh caídos: el CEO se entera como hasta ahora; se reintenta con otra clave/pasada
+            log(f'merge directo {key}: {exc}')
+            rec = dict(at=now, key=key, decisionId=e['detail'].get('decisionId'), identifier=e.get('identifier'),
+                       outcome='fallback', reason=f'excepción: {exc.__class__.__name__}')
+        if rec['outcome'] == 'skipped':
+            continue
+        if rec['outcome'] in ('merged', 'reconciled'):
+            handled.add(key)
+        with locked():
+            if dm_mode == 'shadow':
+                append_ack(dict(type='shadow_merge', **{k: v for k, v in rec.items() if k != 'key'}, key=key))
+            st = load_state()
+            sig = st['signals'].get(key)
+            if sig is not None:
+                sig['directMerge'] = dict(mode=dm_mode, outcome=rec['outcome'], reason=rec.get('reason'), at=now)
+            dm = st.setdefault('directMerge', dict(recent=[]))
+            dm['recent'] = (dm.get('recent') or []) + [dict(at=now, decisionId=rec['decisionId'], identifier=rec.get('identifier'),
+                                                           outcome=rec['outcome'], reason=rec.get('reason'))]
+            dm['recent'] = dm['recent'][-10:]
+            save_state(st)
+    return handled
 
 
 def build_parser():

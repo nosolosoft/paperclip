@@ -1141,6 +1141,242 @@ class BoardCmdTests(unittest.TestCase):
         self.assertEqual((w['identifier'], w['head'], w['missing']), ('NSS-10', 'b' * 40, False))
 
 
+class WakeReduction(unittest.TestCase):
+    """B3 (pausa por fallos de run) y B2 (espera por clave sin despertar al CEO). Puro, sin E/S."""
+    def run_(self, i, status, t, err=None, tokens=100):
+        return dict(id=f'r{i}', status=status, errorCode=err, createdAt=t, finishedAt=t + 4, tokens=tokens)
+
+    def test_b3_two_failures_back_off_and_success_resets(self):
+        st = s.empty_state()
+        f1 = self.run_(1, 'failed', 1000, 'acpx_turn_failed', 0)
+        b = s.update_route_backoff(st, 'merge', dict(runs=[f1]), 1010)
+        self.assertEqual((b['failures'], s.backoff_active(b, 1010)), (1, False))  # un fallo aislado no pausa
+        f2 = self.run_(2, 'failed', 1300, 'acpx_turn_failed', 0)
+        b = s.update_route_backoff(st, 'merge', dict(runs=[f1, f2]), 1310)
+        self.assertEqual(b['failures'], 2)
+        self.assertTrue(s.backoff_active(b, 1310 + 29 * MIN))
+        self.assertFalse(s.backoff_active(b, 1304 + 30 * MIN + 1))  # 30 min tras el fin del último fallo
+        f3 = self.run_(3, 'failed', 5000, 'acpx_turn_failed', 0)
+        f4 = self.run_(4, 'succeeded', 5000 + 5 * 3600, tokens=0)  # run «correcto» sin tokens cuenta como fallo
+        b = s.update_route_backoff(st, 'merge', dict(runs=[f1, f2, f3, f4]), 20000)
+        self.assertEqual(b['failures'], 4)
+        self.assertEqual(b['nextAt'] - (f4['finishedAt']), 120 * MIN)  # tope 120
+        ok = self.run_(5, 'succeeded', 30000)
+        b = s.update_route_backoff(st, 'merge', dict(runs=[f1, f2, f3, f4, ok]), 30100)
+        self.assertEqual((b['failures'], b['nextAt'], s.backoff_active(b, 30100)), (0, 0, False))
+        # cancelados son neutros
+        s.update_route_backoff(st, 'merge', dict(runs=[self.run_(6, 'cancelled', 31000, 'issue_terminal_status')]), 31100)
+        self.assertEqual(st['backoff']['merge']['failures'], 0)
+
+    def test_b3_status_note(self):
+        import tempfile, os
+        os.environ['CEO_SUPERVISOR_STATE_DIR'] = tempfile.mkdtemp()
+        try:
+            st = s.empty_state()
+            st['lastTickAt'] = 5000.0
+            st['backoff'] = dict(merge=dict(failures=3, seenAt=1, nextAt=6000.0, lastError='acpx_turn_failed'))
+            n = s.write_status(st, 'act', [], 5000.0)['notes'][0]
+            self.assertEqual((n['kind'], n['route'], n['consecutiveFailures']), ('route_backoff', 'merge', 3))
+            self.assertIn('nextFireAt', n)
+            self.assertNotIn('notes', s.write_status(st, 'act', [], 7000.0))
+        finally:
+            os.environ.pop('CEO_SUPERVISOR_STATE_DIR', None)
+
+    def waiting_sim(self):
+        sim = Sim().tick(snap(issue(status='blocked', agent='a1')), T0)
+        (k,) = sim.pending('unblock', T0)
+        e = sim.state['signals'][k]
+        e['ack'] = dict(at=T0, outcome='noop', cause='run_timeout_waiting', mode='act', recheckAt=T0 + 15 * MIN,
+                        wait=True, waitN=1, fp=e['fp'])
+        return sim, k
+
+    def test_b2_wait_ack_classification(self):
+        self.assertTrue(s.is_wait_ack('noop', 'run_timeout_waiting', 100, ''))
+        self.assertTrue(s.is_wait_ack('noop', 'other', 100, 'run vivo'))
+        self.assertTrue(s.is_wait_ack('noop', 'merge_ready', 100, 'check pendiente: ci'))
+        self.assertFalse(s.is_wait_ack('noop', 'run_timeout_waiting', None, ''))  # sin recheck: no es espera
+        self.assertFalse(s.is_wait_ack('acted', 'run_timeout_waiting', 100, ''))
+        self.assertFalse(s.is_wait_ack('noop', 'other', 100, 'nada'))
+        self.assertEqual([s.wait_backoff_sec(n) // 60 for n in (1, 2, 3, 4, 9)], [15, 30, 60, 120, 120])
+
+    def test_b2_wait_suppresses_until_timer(self):
+        sim, k = self.waiting_sim()
+        same = snap(issue(status='blocked', agent='a1'))
+        sim.tick(same, T0 + 10 * MIN)
+        self.assertEqual(sim.pending('unblock', T0 + 10 * MIN), [])
+        sim.tick(same, T0 + 16 * MIN)
+        self.assertEqual(sim.pending('unblock', T0 + 16 * MIN), [k])  # venció el temporizador
+        # 2.ª espera seguida: 30 min aunque el recheck pedido sea menor
+        sim.state['signals'][k]['ack'] = dict(at=T0 + 16 * MIN, outcome='noop', cause='run_timeout_waiting', mode='act',
+                                              recheckAt=T0 + 20 * MIN, wait=True, waitN=2, fp=sim.state['signals'][k]['fp'])
+        sim.tick(same, T0 + 40 * MIN)
+        self.assertEqual(sim.pending('unblock', T0 + 40 * MIN), [])
+        sim.tick(same, T0 + 47 * MIN)
+        self.assertEqual(sim.pending('unblock', T0 + 47 * MIN), [k])
+
+    def test_b2_changed_state_or_new_signal_refires(self):
+        sim, k = self.waiting_sim()
+        changed = snap(issue(status='blocked', agent='a1'))
+        changed['lastRuns'] = {'i1': 'r9:failed'}  # terminó un run de la tarea
+        sim.tick(changed, T0 + 2 * MIN)
+        self.assertEqual(sim.pending('unblock', T0 + 2 * MIN), [k])
+        sim, k = self.waiting_sim()
+        sim.tick(snap(issue(status='blocked', agent='a1'), issue(iid='i2', ident='NSS-11', status='blocked', agent='a1')), T0 + 2 * MIN)
+        self.assertEqual(len(sim.pending('unblock', T0 + 2 * MIN)), 1)  # solo la nueva; la esperada sigue suprimida
+        self.assertNotIn(k, sim.pending('unblock', T0 + 2 * MIN))
+
+    def test_b2_non_wait_noop_keeps_old_behaviour(self):
+        sim, k = self.waiting_sim()
+        e = sim.state['signals'][k]
+        e['ack'] = dict(at=T0, outcome='noop', cause='other', mode='act', recheckAt=T0 + 5 * MIN)
+        sim.tick(snap(issue(status='blocked', agent='a1')), T0 + 6 * MIN)
+        self.assertEqual(sim.pending('unblock', T0 + 6 * MIN), [k])
+
+
+class DirectMerge(unittest.TestCase):
+    """B1. Reutiliza el andamiaje de BoardCmdTests (q/gh/http sustituidos) sin heredar sus tests."""
+    IID, PID, RUN, DID = BoardCmdTests.IID, BoardCmdTests.PID, BoardCmdTests.RUN, BoardCmdTests.DID
+    KEY = 'decision:' + BoardCmdTests.DID
+    fake_gh = BoardCmdTests.fake_gh
+    fake_http = BoardCmdTests.fake_http
+    fake_q = BoardCmdTests.fake_q
+    merged_calls = BoardCmdTests.merged_calls
+    run_return = BoardCmdTests.run_return
+    call = BoardCmdTests.call
+
+    def tearDown(self):
+        BoardCmdTests.tearDown(self)
+
+    def setUp(self):
+        BoardCmdTests.setUp(self)
+        self.dec_rows = [[self.DID, 'decided', 'merge', 'ceo.merge_approval', 'standing',
+                          self.json.dumps(dict(issueId='iid', identifier='NSS-10', head='b' * 40, repo='o/r', pr=7)), 'NSS-1']]
+        self.approval = ['decided', 'merge', 'ceo.merge_approval', 'iid', 'b' * 40, '100']
+        self.approvals = {self.DID: self.approval}
+        self.entry = dict(kind='decision', ack=None, identifier='NSS-10',
+                          detail=dict(decisionId=self.DID, ruleKey='ceo.merge_approval'))
+
+    def go(self, mode):
+        return s.run_direct_merges(self.cfg, mode, [(self.KEY, self.entry)], s.time.time())
+
+    def acks(self, t):
+        return [a for a in s.read_acks() if a['type'] == t]
+
+    def test_shadow_logs_and_does_not_merge(self):
+        self.assertEqual(self.go('shadow'), set())  # nada resuelto: el CEO sigue siendo avisado
+        self.assertEqual(self.merged_calls(), [])
+        (a,) = self.acks('shadow_merge')
+        self.assertEqual((a['decisionId'], a['would']), (self.DID, 'merge'))
+        self.assertEqual(self.acks('decision_ack') + self.acks('merge'), [])
+        self.assertEqual(s.load_state()['directMerge']['recent'][0]['outcome'], 'would_merge')
+
+    def test_on_clean_merge_resolves_without_ceo(self):
+        self.assertEqual(self.go('on'), {self.KEY})
+        self.assertEqual(len(self.merged_calls()), 1)
+        self.assertEqual([(a['outcome'], a['decisionId']) for a in self.acks('decision_ack')],
+                         [('claimed', self.DID), ('acted', self.DID)])
+        (m,) = self.acks('merge')
+        self.assertEqual(m['approvalId'], self.DID)
+        # nueva pasada: la decisión ya está cerrada, no se vuelve a mergear ni a registrar
+        self.assertEqual(self.go('on'), set())
+        self.assertEqual((len(self.merged_calls()), len(self.acks('merge'))), (1, 1))
+        self.assertEqual([c for c in self.calls if c[0] != 'GET'], [])  # sin Decisiones ni comentarios nuevos
+
+    def test_on_head_changed_falls_back_to_ceo(self):
+        self.pr['headRefOid'] = 'c' * 40
+        self.assertEqual(self.go('on'), set())
+        self.assertEqual(self.merged_calls(), [])
+        self.assertEqual(self.acks('decision_ack') + self.acks('merge'), [])
+        self.assertIn('head', s.load_state()['directMerge']['recent'][0]['reason'])
+
+    def test_on_ci_not_green_or_conflict_falls_back(self):
+        self.pr['statusCheckRollup'] = [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]
+        self.assertEqual(self.go('on'), set())
+        self.pr['statusCheckRollup'] = [{'name': 'ci', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]
+        self.pr['mergeable'] = 'CONFLICTING'
+        self.assertEqual(self.go('on'), set())
+        self.assertEqual(self.merged_calls(), [])
+
+    def test_on_merge_command_rejects_falls_back_and_releases_claim(self):
+        self.hold = True  # el propietario eligió hold para ese head: cmd_merge sale con 4
+        self.assertEqual(self.go('on'), set())
+        self.assertEqual(self.merged_calls(), [])
+        final, claimed, _m = s.decision_ack_state(s.read_acks())
+        self.assertEqual((final, claimed), (set(), set()))  # el CEO podrá reclamarla
+
+    def test_already_merged_reconciles_without_second_merge(self):
+        self.pr['state'] = 'MERGED'
+        self.assertEqual(self.go('on'), {self.KEY})
+        self.assertEqual(self.merged_calls(), [])
+        (m,) = self.acks('merge')
+        self.assertTrue(m['reconciled'])
+        self.assertEqual([a['outcome'] for a in self.acks('decision_ack')], ['acted'])
+        self.go('on')  # reintento tras caída: no duplica
+        self.assertEqual((len(self.acks('merge')), len(self.acks('decision_ack')), self.merged_calls()), (1, 1, []))
+
+    def test_crash_after_claim_is_reconciled_not_remerged(self):
+        s._decision_ack(self.cfg, self.DID, 'claimed', 'detector')  # murió tras reclamar y tras mergear
+        s.append_ack(dict(type='merge', at=s.time.time(), issueId='iid', head='b' * 40, approvalId=self.DID))
+        self.pr['state'] = 'MERGED'
+        self.assertEqual(self.go('on'), {self.KEY})
+        self.assertEqual((self.merged_calls(), len(self.acks('merge'))), ([], 1))
+        self.assertEqual(s.decision_ack_state(s.read_acks())[0], {self.DID})
+
+    def test_claim_by_ceo_run_is_respected(self):
+        s._decision_ack(self.cfg, self.DID, 'claimed', 'run del CEO')
+        self.assertEqual(self.go('on'), set())
+        self.assertEqual(self.merged_calls(), [])
+
+    def test_merge_tasks_goes_to_ceo(self):
+        self.dec_rows[0][2] = 'merge_tasks'
+        self.approval[1] = 'merge_tasks'
+        self.assertEqual(self.go('on'), set())
+        self.assertEqual(self.merged_calls(), [])
+
+    def pass_(self, mode):
+        import os
+        sid = {'unblock': '77777777-7777-7777-7777-777777777771', 'merge': '77777777-7777-7777-7777-777777777772'}
+        self.cfg.update(directMerge=mode, standingIssues={r: dict(id=i, identifier='NSS-9') for r, i in sid.items()})
+        self.json.dump(self.cfg, open(os.environ['CEO_SUPERVISOR_CONFIG'], 'w'))
+        stand = {r: dict(route=r, id=i, identifier='NSS-9', status='done', live=False, assignedToCeo=True, hidden=False,
+                         lastWake=None, lastRunAt=None, parkedWakeAt=None, runs=[]) for r, i in sid.items()}
+        sn = dict(issues={}, busy=set(), blockers={}, interactions=[], longRuns=[], mergeEpoch={}, standing=stand, configRevs=0,
+                  qaWatch={}, ceoEnvKeys=[], lastRuns={}, decided=[(self.DID, 'NSS-10', 100, 'ceo.merge_approval', 'iid')])
+        fired = []
+        orig = (s.snapshot, s.fire_route, s.cancel_closed_task_decisions)
+        s.snapshot = lambda cfg, w=(): sn
+        s.cancel_closed_task_decisions = lambda cfg: None
+        s.fire_route = lambda cfg, route, standing, pend, total=None: (fired.append((route, [k for k, _ in pend])) or (True, 200))
+        try:
+            s.run_pass()
+        finally:
+            s.snapshot, s.fire_route, s.cancel_closed_task_decisions = orig
+        return fired
+
+    def test_run_pass_on_does_not_wake_ceo(self):
+        self.assertEqual(self.pass_('on'), [])
+        self.assertEqual(len(self.merged_calls()), 1)
+
+    def test_run_pass_shadow_still_wakes_ceo(self):
+        self.assertEqual(self.pass_('shadow'), [('merge', [self.KEY])])
+        self.assertEqual(self.merged_calls(), [])
+        self.assertEqual(len(self.acks('shadow_merge')), 1)
+
+    def test_run_pass_on_fallback_wakes_ceo(self):
+        self.pr['headRefOid'] = 'c' * 40
+        self.assertEqual(self.pass_('on'), [('merge', [self.KEY])])
+
+    def test_shadow_then_on_reevaluates_once(self):
+        self.go('shadow')
+        e = dict(self.entry, directMerge=s.load_state()['directMerge'] and dict(mode='shadow', outcome='would_merge'))
+        self.assertFalse(s.direct_merge_candidate(e, 'shadow'))
+        self.assertTrue(s.direct_merge_candidate(e, 'on'))
+
+    def test_default_mode_is_shadow(self):
+        self.assertEqual((s.direct_merge_mode({}), s.direct_merge_mode(dict(directMerge='on')),
+                          s.direct_merge_mode(dict(directMerge='bogus'))), ('shadow', 'on', 'off'))
+
+
 ENG = '44444444-4444-4444-4444-444444444444'
 
 

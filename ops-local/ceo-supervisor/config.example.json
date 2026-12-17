@@ -12,5 +12,9 @@
     "unblock": {"id": "", "identifier": ""},
     "merge": {"id": "", "identifier": ""}
   },
-  "exclude": ["NSS-866", "NSS-748", "NSS-749", "NSS-750", "NSS-751", "NSS-752"]
+  "exclude": ["NSS-866", "NSS-748", "NSS-749", "NSS-750", "NSS-751", "NSS-752"],
+  "directMerge": "shadow",
+  "waitSuppression": true,
+  "waitBackoffMin": [15, 30, 60, 120],
+  "failureBackoff": {"threshold": 2, "baseMin": 30, "capMin": 120}
 }

@@ -789,6 +789,8 @@ export type {
   IssueUnblockDescriptor,
   IssueUnblockCondition,
   IssueUnblockOwner,
+  IssueWaitCondition,
+  IssueWaitFor,
   IssueBlockedInboxIssueRef,
   IssueBlockedInboxOwner,
   IssueBlockedInboxOwnerType,

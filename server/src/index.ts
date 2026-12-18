@@ -223,6 +223,7 @@ import { ensureDecisionSigningSecret } from "./services/decision-signing.js";
 import { qaBaseWatcherService, QA_BASE_WATCHER_INTERVAL_MS } from "./services/qa-base-watcher.js";
 import { qaIntegrationRunnerService } from "./services/qa-integration-runner.js";
 import { pullRequestMergeWaitService, PULL_REQUEST_MERGE_WAIT_INTERVAL_MS } from "./services/pull-request-merge-waits.js";
+import { waitConditionSweepService, WAIT_CONDITION_SWEEP_INTERVAL_MS } from "./services/wait-condition-sweep.js";
 import type { QaMergeGateSweepScope } from "./services/qa-merge-gate.js";
 import { createDecisionRetentionNotifyOriginAgent, createDecisionWakeOriginAgent } from "./services/decision-wakeup.js";
 import {
@@ -1776,6 +1777,23 @@ async function startServerWithDatabaseTeardown(
         .catch((err) => logger.error({ err }, "pull request merge wait sweep failed"))
         .finally(() => { pullRequestMergeWaitSweepInFlight = false; }));
     };
+    const waitConditionWaits = waitConditionSweepService(db as unknown as Db, {
+      wakeup: heartbeat.wakeup,
+    });
+    let waitConditionSweepInFlight = false;
+    const scheduleWaitConditionSweep = (): void => {
+      if (heartbeatSchedulerStopped || waitConditionSweepInFlight) return;
+      waitConditionSweepInFlight = true;
+      trackHeartbeatSchedulerWork(waitConditionWaits
+        .sweep()
+        .then((result) => {
+          if (result.resolved > 0) {
+            logger.info(result, "wait condition sweep changed tasks");
+          }
+        })
+        .catch((err) => logger.error({ err }, "wait condition sweep failed"))
+        .finally(() => { waitConditionSweepInFlight = false; }));
+    };
     // Hold the drain slot during recovery so no job is claimed before stale
     // `running` rows from a previous process are requeued.
     qaIntegrationDrainInFlight = true;
@@ -2270,6 +2288,7 @@ async function startServerWithDatabaseTeardown(
       }
       requestQaMergeGateSweep("full");
       schedulePullRequestMergeWaitSweep();
+
       scheduleQaBaseWatcherPoll();
       scheduleTerminalIssueProcessSweep();
       scheduleForkTickIfNeeded();
@@ -2304,7 +2323,14 @@ async function startServerWithDatabaseTeardown(
       // Fork: run one initial sweep at scheduler start; further ticks only arm
       // while QA merge-gate or PR merge-wait work is active.
       runForkSchedulerTick();
-      server.on("close", () => clearTimeout(forkSchedulerTimer));
+      // Wait-condition sweep: a plain interval, because a newly blocked issue
+      // with `waitFor` can appear at any time and must not depend on pending flags.
+      const waitConditionTimer = setInterval(() => {
+        if (isIdleTaskDrainActive() || isWarmStandby()) return;
+        scheduleWaitConditionSweep();
+      }, WAIT_CONDITION_SWEEP_INTERVAL_MS);
+      waitConditionTimer.unref();
+      server.on("close", () => { clearTimeout(forkSchedulerTimer); clearInterval(waitConditionTimer); });
     };
     // Same order as before: recovery passes, then housekeeping, then the
     // scheduler. A pass that fails is logged and the passes after it, the

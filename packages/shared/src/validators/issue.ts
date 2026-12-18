@@ -848,6 +848,18 @@ const createIssueBaseSchema = z.object({
         type: z.literal("pull_request_merged"),
         url: z.string().url(),
       }).strict().optional().nullable(),
+      waitFor: z.object({
+        condition: z.discriminatedUnion("kind", [
+          z.object({ kind: z.literal("lockFile"), path: z.string().trim().min(1).max(1024), host: z.string().trim().min(1).max(255).optional() }).strict(),
+          z.object({ kind: z.literal("systemdUnit"), unit: z.string().trim().min(1).max(255), host: z.string().trim().min(1).max(255).optional() }).strict(),
+          z.object({ kind: z.literal("fileExists"), path: z.string().trim().min(1).max(1024), host: z.string().trim().min(1).max(255).optional() }).strict(),
+          z.object({ kind: z.literal("ghChecks"), repo: z.string().trim().min(1).max(255), sha: z.string().trim().min(1).max(255) }).strict(),
+          z.object({ kind: z.literal("issueDone"), issueId: z.string().guid() }).strict(),
+          z.object({ kind: z.literal("time"), notBefore: z.string().datetime() }).strict(),
+        ]),
+        pollSec: z.number().int().min(10).max(86400).optional(),
+        maxWaitUntil: z.string().datetime().optional(),
+      }).strict().optional().nullable(),
     })
     .strict()
     .optional()

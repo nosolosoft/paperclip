@@ -633,11 +633,29 @@ export type IssueUnblockOwner = { agentId: string } | { userId: string } | "boar
 
 export type IssueUnblockCondition = { type: "pull_request_merged"; url: string };
 
-export interface IssueUnblockDescriptor {
-  owner: IssueUnblockOwner;
-  action: string;
-  condition?: IssueUnblockCondition | null;
+/** Machine-checkable external condition a blocked issue waits on (measure 1). */
+export type IssueWaitCondition =
+  | { kind: "lockFile"; path: string; host?: string }
+  | { kind: "systemdUnit"; unit: string; host?: string }
+  | { kind: "fileExists"; path: string; host?: string }
+  | { kind: "ghChecks"; repo: string; sha: string }
+  | { kind: "issueDone"; issueId: string }
+  | { kind: "time"; notBefore: string };
+
+export interface IssueWaitFor {
+  condition: IssueWaitCondition;
+  /** Seconds between sweeper evaluations; default 300. */
+  pollSec?: number;
+  /** ISO timestamp; hard ceiling after which the issue always wakes. Default blockedAt + 14h. */
+  maxWaitUntil?: string;
 }
+ 
+ export interface IssueUnblockDescriptor {
+   owner: IssueUnblockOwner;
+   action: string;
+   condition?: IssueUnblockCondition | null;
+  waitFor?: IssueWaitFor | null;
+ }
 
 /** Wake context of `issue_blocker_stalled`: the stalled issue and the recovery action it waits on. */
 export interface IssueBlockerStalledWakeContext {

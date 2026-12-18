@@ -16898,11 +16898,22 @@ async function applyDefaultQaDispositionRouting(input: {
       if (enteringBlocked) {
         const blockedIssue = issue;
         let ownerNotifiedAt: Date | null = null;
+        const [latestRun] = actor.actorType === "agent" && actor.agentId && actor.runId
+          ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, blockedIssue.companyId), eq(heartbeatRuns.agentId, actor.agentId),
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${blockedIssue.id}`,
+            )).orderBy(desc(heartbeatRuns.createdAt)).limit(1)
+          : [];
         await deliverAgentUnblockNotification({
           issue: blockedIssue,
           wakeup: heartbeat.wakeup,
           markNotified: async (blockedOwnerNotifiedAt) => {
             ownerNotifiedAt = blockedOwnerNotifiedAt;
+          },
+          // Suppress only when the authenticated actor's run is the latest run for this issue.
+          selfBlockContext: {
+            blockedByAgentId: latestRun?.id === actor.runId ? actor.agentId : null,
+            blockedByRunFinishedAt: blockedIssue.blockedTransitionAt,
           },
         });
         if (ownerNotifiedAt) {

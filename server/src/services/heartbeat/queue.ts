@@ -171,6 +171,9 @@ import {
 } from "../issue-rewake-throttle.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
+  WAIT_GATE_SKIP_REASON, WAIT_GATED_AUTOMATIC_REASONS, execGhCheckRuns, isWaitConditionPending, isWaitGateEnabled, waitForOf,
+} from "../wait-gate.js";
+import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   isDependencyResolvedWakePayload,
   dependencyResolvedWakePayloadSql,
@@ -3514,6 +3517,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           interaction: true,
         };
       }
+    // Measure 1 (wait gate): automatic wakes must not fire while the issue is
+    // blocked on a still-pending machine-checkable waitFor. Human comments,
+    // decisions, assignments and review requests keep waking as before.
+    if (issueId && reason && WAIT_GATED_AUTOMATIC_REASONS[reason] && isWaitGateEnabled() && !executionWaitRequestId) {
+      const [blockedRow] = await db.select({
+        status: issues.status, unblockDescriptor: issues.unblockDescriptor, blockedTransitionAt: issues.blockedTransitionAt,
+      }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))).limit(1);
+      if (blockedRow?.status === "blocked" && waitForOf(blockedRow.unblockDescriptor) && await isWaitConditionPending({
+        descriptor: blockedRow.unblockDescriptor, blockedTransitionAt: blockedRow.blockedTransitionAt,
+      }, {
+        ghChecksPending: execGhCheckRuns,
+        isIssueDone: async (id) => {
+          const [row] = await db.select({ status: issues.status }).from(issues)
+            .where(and(eq(issues.id, id), eq(issues.companyId, agent.companyId))).limit(1);
+          if (!row) throw new Error("waited-on issue not found");
+          return row.status === "done";
+        },
+      })) {
+        await writeSkippedHeartbeatRequest(WAIT_GATE_SKIP_REASON, {
+          requestedReason: reason,
+          waitFor: blockedRow.unblockDescriptor ? waitForOf(blockedRow.unblockDescriptor) : null,
+        });
+        return null;
+      }
+    }
+
+
     }
 
     if (issueId) {

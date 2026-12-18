@@ -419,6 +419,7 @@ import {
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
+import { execGhCheckRuns } from "../services/wait-gate.js";
 import {
   assertIssueReviewVerdictActorAllowed,
   isIssueReviewVerdictInteraction,
@@ -16909,6 +16910,15 @@ async function applyDefaultQaDispositionRouting(input: {
           wakeup: heartbeat.wakeup,
           markNotified: async (blockedOwnerNotifiedAt) => {
             ownerNotifiedAt = blockedOwnerNotifiedAt;
+          },
+          waitGateDeps: {
+            ghChecksPending: execGhCheckRuns,
+            isIssueDone: async (issueId) => {
+              const [row] = await db.select({ status: issueRows.status }).from(issueRows)
+                .where(and(eq(issueRows.id, issueId), eq(issueRows.companyId, blockedIssue.companyId))).limit(1);
+              if (!row) throw new Error("waited-on issue not found");
+              return row.status === "done";
+            },
           },
           // Suppress only when the authenticated actor's run is the latest run for this issue.
           selfBlockContext: {

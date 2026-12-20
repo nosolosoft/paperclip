@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { terminateFixturesUnder } from "./test-fixture-cleanup.mjs";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -569,8 +569,21 @@ async function runVitest(args, label, testShard = null, exactFiles = false) {
   } finally {
     // Fork: cleanup the per-invocation test root (merge left `testRoot` undefined).
     terminateFixturesUnder(isolated.testRoot);
-    rmSync(isolated.testRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    removeTestRoot(isolated.testRoot);
   }
+}
+
+// Runtime bundles are written read-only (0555 dirs), so restore owner write
+// permission on directories before removing the per-invocation root.
+function removeTestRoot(root) {
+  const restoreWrite = (dir) => {
+    chmodSync(dir, 0o700);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) restoreWrite(path.join(dir, entry.name));
+    }
+  };
+  if (existsSync(root)) restoreWrite(root);
+  rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
 
 function selectChatSuites(shardIndex = null, shardCount = null) {

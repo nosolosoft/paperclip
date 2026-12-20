@@ -93,6 +93,7 @@ const agentExecutionWorkspaceConfigSchema = z.object({
 
 export const agentRuntimeConfigSchema = z.object({
   aiConnection: aiConnectionBindingSchema.optional(),
+  cloudTrialInference: z.boolean().optional(),
   debug: z.object({
     providerTrace: z.literal("raw").optional(),
   }).strict().optional(),
@@ -305,7 +306,7 @@ export const wakeAgentSchema = z.object({
 export type WakeAgent = z.infer<typeof wakeAgentSchema>;
 
 export const resetAgentSessionSchema = z.object({
-  taskKey: z.string().min(1).optional().nullable(),
+  taskKey: z.string().trim().min(1).optional().nullable(),
 });
 
 export type ResetAgentSession = z.infer<typeof resetAgentSessionSchema>;
@@ -321,6 +322,7 @@ export const testAdapterEnvironmentSchema = z.object({
     OPENAI_API_KEY: z.string().max(16384),
     OPENROUTER_API_KEY: z.string().max(16384),
     GEMINI_API_KEY: z.string().max(16384),
+    GOOGLE_GENERATIVE_AI_API_KEY: z.string().max(16384),
     XAI_API_KEY: z.string().max(16384),
     GROQ_API_KEY: z.string().max(16384),
     OPENCODE_API_KEY: z.string().max(16384),

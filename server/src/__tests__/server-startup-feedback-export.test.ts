@@ -1561,6 +1561,27 @@ describe("startServer feedback export wiring", () => {
     }
   });
 
+  it("runs the stale wake janitor at startup and on its own interval without any QA/PR-merge work", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true, heartbeatSchedulerIntervalMs: 30000 }));
+    const maintenanceTicks: Array<() => void> = [];
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void, delay?: number) => {
+      if (delay === 60_000) maintenanceTicks.push(callback);
+      return { unref() {}, ref() {} } as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval);
+    try {
+      await startServer();
+      await settleStartupHousekeeping(); await settleStartupHousekeeping(); await settleStartupHousekeeping();
+      const before = heartbeatServiceMock.cancelStaleIssueWakeups.mock.calls.length;
+      expect(before).toBe(1);
+      expect(maintenanceTicks.length).toBeGreaterThan(0);
+      for (const tick of maintenanceTicks) tick();
+      await settleStartupHousekeeping();
+      expect(heartbeatServiceMock.cancelStaleIssueWakeups.mock.calls.length).toBeGreaterThan(before);
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
+
   it("loads secret expiry deadlines successfully during enabled startup", async () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
     await startServer();
@@ -1770,9 +1791,10 @@ describe("startServer feedback export wiring", () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: enabled }));
     heartbeatServiceMock.reconcileCostAccounting.mockRejectedValueOnce(new Error("temporary ledger outage"));
     let tick: (() => void) | undefined;
-    const timer = vi.spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void) => {
-      tick = callback;
-      return 1 as unknown as ReturnType<typeof setInterval>;
+    const timer = vi.spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void, delay?: number) => {
+      // Fork: the 60s maintenance/wait-condition intervals are intentionally unconditional.
+      if (delay !== 60_000) tick = callback;
+      return { unref() {}, ref() {} } as unknown as ReturnType<typeof setInterval>;
     }) as typeof setInterval);
     try {
       expect((await startServer()).server).toBe(fakeServer);

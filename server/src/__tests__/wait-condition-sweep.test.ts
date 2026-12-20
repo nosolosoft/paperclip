@@ -1,3 +1,4 @@
+import type { IssueWaitFor } from "@paperclipai/shared";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
@@ -41,7 +42,7 @@ describeDatabase("wait condition sweep and queue gate", () => {
     await db.insert(issues).values({
       id: issueId, companyId, title: "Waiting on lock", status: "blocked", assigneeAgentId: agentId, responsibleUserId: "responsible-user",
       blockedTransitionAt: new Date(Date.now() - blockedAgeMs),
-      unblockDescriptor: { owner: { agentId }, action: "Resume benchmark", waitFor },
+      unblockDescriptor: { owner: { agentId }, action: "Resume benchmark", waitFor: waitFor as IssueWaitFor },
     });
     return { companyId, agentId, issueId };
   }

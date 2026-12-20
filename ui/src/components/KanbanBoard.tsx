@@ -22,14 +22,14 @@ import { StatusIcon } from "./StatusIcon";
 import { PriorityIcon } from "./PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { Identity } from "./Identity";
-import type { Issue, IssueDisplayStatus, IssueStatus } from "@paperclipai/shared";
+import type { Issue, IssueDisplayStatus, IssueStatus, Project } from "@paperclipai/shared";
 import { AlertTriangle } from "lucide-react";
 import { isSuccessfulRunHandoffRequired } from "../lib/successful-run-handoff";
 import { collectSubtreeLiveCounts } from "../lib/liveIssueIds";
 import { cn } from "../lib/utils";
-import { pickTextColorForPillBg } from "../lib/color-contrast";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { brandChipBadge } from "@/lib/status-colors";
 import { HorizontalScrollViewport } from "./HorizontalScrollViewport";
 
 export const KANBAN_BOARD_HIGH_VOLUME_THRESHOLD = 100;
@@ -151,13 +151,13 @@ interface Agent {
   name: string;
 }
 
-type ProjectById = ReadonlyMap<string, { name: string; color: string | null }>;
-const EMPTY_PROJECT_BY_ID: ProjectById = new Map();
-
 interface KanbanBoardProps {
   issues: Issue[];
-  projectById?: ProjectById;
   agents?: Agent[];
+  // Fork: projectById/showProjects keep the project label on cards (upstream
+  // added showProjects gating; fork CoordinatorTasks/IssuesList pass it).
+  projectById?: ReadonlyMap<string, Pick<Project, "name" | "color">>;
+  showProjects?: boolean;
   liveIssueIds?: Set<string>;
   compactCards?: boolean;
   collapsedStatuses?: string[];
@@ -173,8 +173,8 @@ interface KanbanBoardProps {
 function KanbanColumn({
   status,
   issues,
-  projectById,
   agents,
+  projectById,
   liveIssueIds,
   subtreeLiveCounts,
   compactCards = false,
@@ -185,8 +185,8 @@ function KanbanColumn({
 }: {
   status: IssueDisplayStatus;
   issues: Issue[];
-  projectById: ProjectById;
   agents?: Agent[];
+  projectById?: KanbanBoardProps["projectById"];
   liveIssueIds?: Set<string>;
   subtreeLiveCounts?: ReadonlyMap<string, number>;
   compactCards?: boolean;
@@ -252,8 +252,8 @@ function KanbanColumn({
             <KanbanCard
               key={issue.id}
               issue={issue}
-              projectById={projectById}
               agents={agents}
+              project={issue.projectId ? projectById?.get(issue.projectId) : undefined}
               isLive={liveIssueIds?.has(issue.id)}
               subtreeLiveCount={subtreeLiveCounts?.get(issue.id) ?? 0}
               compact={compactCards}
@@ -284,8 +284,8 @@ function KanbanColumn({
 
 function KanbanCard({
   issue,
-  projectById,
   agents,
+  project,
   isLive,
   subtreeLiveCount = 0,
   isOverlay,
@@ -293,8 +293,8 @@ function KanbanCard({
   className,
 }: {
   issue: Issue;
-  projectById: ProjectById;
   agents?: Agent[];
+  project?: Pick<Project, "name" | "color">;
   isLive?: boolean;
   subtreeLiveCount?: number;
   isOverlay?: boolean;
@@ -319,7 +319,6 @@ function KanbanCard({
     if (!id || !agents) return null;
     return agents.find((a) => a.id === id)?.name ?? null;
   };
-  const project = issue.projectId ? projectById.get(issue.projectId) : undefined;
 
   return (
     <Card
@@ -379,23 +378,6 @@ function KanbanCard({
           )}
         </div>
         <p className={`${compact ? "mb-1.5 text-xs" : "mb-2 text-sm"} leading-snug line-clamp-2`}>{issue.title}</p>
-        {project ? (
-          <span
-            className={cn(
-              "flex min-w-0 items-center gap-2 text-xs font-medium text-muted-foreground",
-              compact ? "mb-1.5" : "mb-2",
-            )}
-            style={project.color ? { color: pickTextColorForPillBg(project.color, 0.12) } : undefined}
-            title={project.name}
-          >
-            <span
-              className="h-1.5 w-1.5 shrink-0 rounded-full"
-              style={{ backgroundColor: project.color ?? "var(--muted-foreground)" }}
-              aria-hidden="true"
-            />
-            <span className="min-w-0 truncate">{project.name}</span>
-          </span>
-        ) : null}
         <div className="flex items-center gap-2 min-w-0">
           {/* PAP-411: priority UI hidden behind SHOW_TASK_PRIORITY_UI. */}
           {SHOW_TASK_PRIORITY_UI && <PriorityIcon priority={issue.priority} />}
@@ -410,6 +392,16 @@ function KanbanCard({
             );
           })()}
         </div>
+        {project ? (
+          <Badge variant="outline" className={cn(brandChipBadge.gray, "mt-2 max-w-full min-w-0")} title={project.name}>
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ backgroundColor: project.color ?? "var(--muted-foreground)" }}
+            />
+            <span className="truncate">{project.name}</span>
+          </Badge>
+        ) : null}
       </Link>
     </Card>
   );
@@ -419,8 +411,9 @@ function KanbanCard({
 
 export function KanbanBoard({
   issues,
-  projectById = EMPTY_PROJECT_BY_ID,
   agents,
+  projectById,
+  showProjects = false,
   liveIssueIds,
   compactCards = false,
   collapsedStatuses = [],
@@ -496,8 +489,8 @@ export function KanbanBoard({
     <KanbanColumn
       key={status}
       status={status}
+      projectById={showProjects ? projectById : undefined}
       issues={columnIssues[status] ?? []}
-      projectById={projectById}
       agents={agents}
       liveIssueIds={liveIssueIds}
       subtreeLiveCounts={subtreeLiveCounts}
@@ -527,7 +520,13 @@ export function KanbanBoard({
         : <div className="flex gap-3 overflow-x-auto pb-4 -mx-2 px-2">{columns}</div>}
       <DragOverlay>
         {activeIssue ? (
-          <KanbanCard issue={activeIssue} projectById={projectById} agents={agents} isOverlay compact={compactCards} />
+          <KanbanCard
+            issue={activeIssue}
+            agents={agents}
+            project={showProjects && activeIssue.projectId ? projectById?.get(activeIssue.projectId) : undefined}
+            isOverlay
+            compact={compactCards}
+          />
         ) : null}
       </DragOverlay>
     </DndContext>

@@ -99,16 +99,23 @@ preflight", "Start Dev", "Quick Health Checks", and "Database in Dev" in
 4. **Keep behavior with its owning module.**
    Provider protocols, payload parsing, and feature-specific sequencing belong to the module that owns them. Shared code uses narrow, normalized contracts. Explain any substantive change outside the owning module. See [`rules/module-boundaries.mdc`](rules/module-boundaries.mdc).
 
-5. Keep repo plan docs dated and centralized.
+5. **Keep deployment policy out of Core.**
+   Do not hardcode Cloud allowlists, provider choices, or deployment-specific
+   defaults here. Core provides generic, documented configuration mechanisms;
+   the deployment repository supplies and owns its policy. Changing a Cloud
+   policy must not require a Core code change. See
+   [harness availability](doc/harness-availability.md) for an example contract.
+
+6. Keep repo plan docs dated and centralized.
 When you are creating a plan file in the repository itself, new plan documents belong in `doc/plans/` and should use `YYYY-MM-DD-slug.md` filenames. This does not replace Paperclip issue planning: if a Paperclip issue asks for a plan, update the issue `plan` document per the `paperclip` skill instead of creating a repo markdown file.
 
-6. Attach inspectable generated artifacts.
+7. Attach inspectable generated artifacts.
 When your task produces a user-inspectable deliverable file, follow the Paperclip skill's "Generated Artifacts and Work Products" workflow before final disposition. In this repo, prefer the self-contained skill helper at `skills/paperclip/scripts/paperclip-upload-artifact.sh` so the file is available through the Paperclip API, create/update an artifact work product when the file is the deliverable, link the uploaded artifact in the final issue comment, and then set status. Do not rely on local filesystem paths as the only access path. If an important file intentionally remains workspace-only, create/update a work product with `metadata.resourceRef.kind: "workspace_file"` and a workspace-relative path, then name that work product and path in the final comment. Treat browse/search as a fallback for recovering workspace files, not the preferred deliverable path. See `doc/AGENT-ARTIFACTS.md` for details and `.mp4`/`.webm` examples.
 
-7. Treat manual agent configuration as authoritative.
+8. Treat manual agent configuration as authoritative.
 A newer user-authored agent configuration revision always overrides backups, forensic manifests, baselines, defaults, and previously documented target values. Never "correct" `adapterConfig`, `runtimeConfig`, model selection, instructions, or workspace settings from historical evidence after a user has changed them. Recovery watchers and anomaly handlers are detect-only and must never remediate configuration. An agent may mutate configuration only when the current user request explicitly names the exact desired change; immediately before applying it, read the live configuration and latest revision again. If live user intent conflicts with recovery evidence, preserve the live value and report the conflict.
 
-8. Name the three data paths correctly.
+9. Name the three data paths correctly.
 This repo has three separate data paths. Do not confuse them. Match a change to a path by its file path, not by the word "observability" or "telemetry" alone.
 
 - **Telemetry** is the Paperclip first-party event system. It is opt-out and it sends data to a Paperclip endpoint by default. Its paths are:
@@ -133,7 +140,6 @@ Apply a review level that matches the path:
 - **Run-log change (no extra review).** A run-log change needs neither review level above, because the data stays in the instance database.
 
 **Exclusion.** The word "observability" in a file such as `server/src/services/recovery-observability.ts` names a different concept. Apply this rule by path, not by word match.
-
 
 ## 6. Database Changes
 

@@ -7,7 +7,8 @@
 //   tsx scripts/migration-compatibility.ts <file.sql>...   classify the named files
 //   tsx scripts/migration-compatibility.ts --check [--base <ref>]
 //       fail when a migration added since the merge base with <ref>
-//       (default origin/master, then master) is `unknown` without an override
+//       (default origin/master, then master) is `unknown` or `requires_staging`
+//       without an override
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -64,13 +65,14 @@ function migrationsAddedSince(requestedBase: string | null): { base: string; pri
 // Fork: this fork renumbers upstream migrations (fork-only migrations are
 // inserted before them), so exact file names never match upstream. A migration
 // counts as prior when its name without the numeric prefix exists in upstream
-// (origin/master) or in the published fork branch; only migrations new to
-// both are checked.
+// (origin/master) or in the fork branch (local or published; the fork is not
+// pushed routinely, so the local branch is authoritative); only migrations new
+// to all of them are checked.
 function forkMigrationsAddedSince(): { base: string; prior: string[]; files: string[] } | null {
   const unnumbered = (file: string) => file.replace(/^\d+_/, "");
   const existing = new Set<string>();
   const bases: string[] = [];
-  for (const ref of ["origin/master", "master", "fork/paperclip-stable-auto"]) {
+  for (const ref of ["origin/master", "master", "paperclip-stable-auto", "fork/paperclip-stable-auto"]) {
     const listed = git(["ls-tree", "--name-only", ref]);
     if (!listed?.includes(".sql")) continue;
     bases.push(ref);
@@ -105,7 +107,7 @@ function check(requestedBase: string | null): number {
   for (const notice of result.notices) console.log(`notice: ${notice}`);
   for (const error of result.errors) console.error(`error: ${error}`);
   if (result.passed) {
-    console.log(`migration compatibility: ${added.files.length} new migration(s) since ${added.base.slice(0, 12)}, none unclassified.`);
+    console.log(`migration compatibility: ${added.files.length} new migration(s) since ${added.base.slice(0, 12)}, none blocked.`);
   }
   return result.passed ? 0 : 1;
 }

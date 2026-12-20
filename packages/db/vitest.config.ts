@@ -6,6 +6,6 @@ export default defineConfig({
     exclude: ["dist/**", "node_modules/**"],
     hookTimeout: 30_000,
     teardownTimeout: 30_000,
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "scripts/**/*.test.ts"],
   },
 });

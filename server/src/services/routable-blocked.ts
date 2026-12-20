@@ -56,7 +56,7 @@ export function isSelfBlockWithoutExternalEvent(input: {
 
 export type DeliverAgentUnblockResult =
   | { delivered: true }
-  | { delivered: false; reason: "wait_condition_pending" | "self_block_suppressed" | "not_applicable" };
+  | { delivered: false; reason: "wait_condition_pending" | "self_block_suppressed" | "not_applicable" | "delivery_failed" };
 
 export async function deliverAgentUnblockNotification(input: {
   issue: RoutableBlockedIssue;
@@ -69,6 +69,7 @@ export async function deliverAgentUnblockNotification(input: {
     contextSnapshot: { wakeReason: "issue_unblock_requested"; issueId: string; taskId: string };
   }) => Promise<unknown>;
   markNotified: (notifiedAt: Date) => Promise<unknown>;
+  onError?: (error: unknown) => Promise<unknown>;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   waitGateDeps?: WaitGateDeps;
@@ -89,6 +90,8 @@ export async function deliverAgentUnblockNotificationDetailed(input: {
     contextSnapshot: { wakeReason: "issue_unblock_requested"; issueId: string; taskId: string };
   }) => Promise<unknown>;
   markNotified: (notifiedAt: Date) => Promise<unknown>;
+  /** When provided, delivery failures are reported here instead of thrown. */
+  onError?: (error: unknown) => Promise<unknown>;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   waitGateDeps?: WaitGateDeps;
@@ -121,14 +124,21 @@ export async function deliverAgentUnblockNotificationDetailed(input: {
     }
   }
 
-  await input.wakeup(owner.agentId, {
-    source: "automation",
-    triggerDetail: "system",
-    reason: "issue_unblock_requested",
-    idempotencyKey: `issue-unblock:${issue.id}:${issue.blockedTransitionAt.toISOString()}`,
-    payload: { issueId: issue.id, action: issue.unblockDescriptor.action },
-    contextSnapshot: { wakeReason: "issue_unblock_requested", issueId: issue.id, taskId: issue.id },
-  });
-  await input.markNotified(nowFn());
+  try {
+    await input.wakeup(owner.agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_unblock_requested",
+      idempotencyKey: `issue-unblock:${issue.id}:${issue.blockedTransitionAt.toISOString()}`,
+      payload: { issueId: issue.id, action: issue.unblockDescriptor.action },
+      contextSnapshot: { wakeReason: "issue_unblock_requested", issueId: issue.id, taskId: issue.id },
+    });
+    await input.markNotified(nowFn());
+  } catch (error) {
+    // Wake failures must not fail the caller; blockedOwnerNotifiedAt stays unset so a later sweep retries.
+    if (!input.onError) throw error;
+    await input.onError(error);
+    return { delivered: false, reason: "delivery_failed" };
+  }
   return { delivered: true };
 }

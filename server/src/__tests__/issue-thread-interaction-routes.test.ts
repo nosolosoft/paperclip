@@ -657,6 +657,7 @@ describe("issue thread interaction routes", () => {
       }));
       expect(list).toHaveBeenCalledWith("company-1", ISSUE_ID, {
         actor: owner, userId: owner.userId, cursor: "prior-page", limit: 100,
+        conversation: expect.objectContaining({ id: ISSUE_ID, companyId: "company-1" }),
       });
       expect(mockLogActivity).not.toHaveBeenCalled();
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
@@ -667,6 +668,7 @@ describe("issue thread interaction routes", () => {
       expect(response.status).toBe(200);
       expect(list).toHaveBeenCalledWith("company-1", ISSUE_ID, {
         actor: owner, userId: owner.userId,
+        conversation: expect.objectContaining({ id: ISSUE_ID, companyId: "company-1" }),
       });
     });
 

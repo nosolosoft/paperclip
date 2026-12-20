@@ -60,6 +60,8 @@ export type IssueWakeEligibilityInput = {
   isAuthorizedNativeStatusWake?: boolean;
   /** Host-verified explicit user continuation or reconciled execution delivery. */
   isAuthorizedExecutionContinuation?: boolean;
+  /** Host-verified person question on a conversation the agent owns; the conversation, not the review state, authorizes it. */
+  isAuthorizedConversationQuestionWake?: boolean;
 };
 
 export type IssueWakeEligibility = { allowed: true } | { allowed: false; reason: string };
@@ -198,7 +200,8 @@ export function decideIssueWakeEligibility(input: IssueWakeEligibilityInput): Is
     !["todo", "backlog", "in_progress"].includes(issue.status) &&
     !blockedRecoveryWake &&
     !inReviewRecoveryWake &&
-    !isCurrentReviewParticipant
+    !isCurrentReviewParticipant &&
+    !(input.isAuthorizedConversationQuestionWake === true && issue.assigneeAgentId === agent.id)
   ) {
     return { allowed: false, reason: "engineering_requires_todo_or_in_progress" };
   }

@@ -169,23 +169,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
   }
 
   async function cleanupRetryFixtureOnce() {
-    await db.delete(costEvents);
-    await db.delete(activityLog);
-    await db.delete(environmentLeases);
-    await db.delete(issueRelations);
-    await db.delete(issues);
-    await db.delete(approvals);
-    await db.delete(executionWorkspaces);
-    await db.delete(projects);
-    await cleanupHeartbeatRunDependents();
-    await db.delete(heartbeatRuns);
-    await db.delete(agentWakeupRequests);
-    await db.delete(agentRuntimeState);
-    await db.delete(budgetPolicies);
-    await db.delete(agents);
-    await db.delete(companySkills);
-    await db.delete(companyMemberships);
-    await db.delete(companies);
+    await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
   }
 
   async function seedRetryFixture(input: {

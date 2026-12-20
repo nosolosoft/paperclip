@@ -63,13 +63,14 @@ export interface ReapableIssue {
   companyId: string;
   identifier: string | null;
   terminalAt: Date;
+  /** A run of the issue is still live: its processes are not leftovers yet. */
+  hasLiveRun: boolean;
 }
 
 export interface TerminalIssueProcessReaperDeps {
   listRunTaggedProcesses(): Promise<RunTaggedProcess[]>;
-  /** The subset of `issueIds` that became terminal at or before
-   *  `terminalBefore` and has no live run. */
-  listReapableIssues(issueIds: string[], terminalBefore: Date): Promise<ReapableIssue[]>;
+  /** The terminal issues among `issueIds`, with whether each still has a live run. */
+  listTerminalIssues(issueIds: string[]): Promise<ReapableIssue[]>;
   /** The recorded process of every live run. */
   listLiveRunPids(): Promise<number[]>;
   /** Start ticks of a running process; null when it exited or is a zombie. */
@@ -89,6 +90,10 @@ export interface TerminalIssueProcessReapResult {
   terminated: number;
   forceKilled: number;
   dryRun: number;
+  /** Leftover processes of terminal issues that are still in their grace period or blocked by a live run. */
+  deferred: number;
+  /** Earliest grace expiry among the deferred processes; null when none has one. */
+  nextDeferredAt: Date | null;
 }
 
 export interface TerminalIssueProcessReaper {
@@ -136,7 +141,7 @@ export function createTerminalIssueProcessReaper(deps: TerminalIssueProcessReape
   }
 
   async function sweep(): Promise<TerminalIssueProcessReapResult> {
-    const result: TerminalIssueProcessReapResult = { tagged: 0, issues: 0, terminated: 0, forceKilled: 0, dryRun: 0 };
+    const result: TerminalIssueProcessReapResult = { tagged: 0, issues: 0, terminated: 0, forceKilled: 0, dryRun: 0, deferred: 0, nextDeferredAt: null };
     const tagged = await deps.listRunTaggedProcesses();
     result.tagged = tagged.length;
     if (tagged.length === 0) return result;
@@ -147,8 +152,8 @@ export function createTerminalIssueProcessReaper(deps: TerminalIssueProcessReape
       if (group) group.push(processEntry);
       else byIssue.set(processEntry.issueId, [processEntry]);
     }
-    const terminalBefore = new Date(now().getTime() - TERMINAL_ISSUE_PROCESS_GRACE_MS);
-    const reapable = await deps.listReapableIssues([...byIssue.keys()], terminalBefore);
+    const graceBeforeMs = now().getTime() - TERMINAL_ISSUE_PROCESS_GRACE_MS;
+    const reapable = await deps.listTerminalIssues([...byIssue.keys()]);
     if (reapable.length === 0) return result;
     const liveRunPids = new Set(await deps.listLiveRunPids());
 
@@ -158,6 +163,14 @@ export function createTerminalIssueProcessReaper(deps: TerminalIssueProcessReape
         && !liveRunPids.has(processEntry.pid)
         && !processEntry.ancestorPids.some((pid) => liveRunPids.has(pid)));
       if (leftovers.length === 0) continue;
+      if (issue.hasLiveRun || issue.terminalAt.getTime() > graceBeforeMs) {
+        result.deferred += leftovers.length;
+        if (!issue.hasLiveRun) {
+          const expiry = new Date(issue.terminalAt.getTime() + TERMINAL_ISSUE_PROCESS_GRACE_MS);
+          if (!result.nextDeferredAt || expiry < result.nextDeferredAt) result.nextDeferredAt = expiry;
+        }
+        continue;
+      }
       result.issues += 1;
       const fields = {
         issueId: issue.id,
@@ -309,7 +322,7 @@ export function createProductionTerminalIssueProcessReaper(
   return createTerminalIssueProcessReaper({
     terminateEnabled: deps.terminateEnabled,
     listRunTaggedProcesses: () => listRunTaggedProcesses(),
-    listReapableIssues: async (issueIds, terminalBefore) => {
+    listTerminalIssues: async (issueIds) => {
       if (issueIds.length === 0) return [];
       const rows = await db
         .select({
@@ -317,13 +330,7 @@ export function createProductionTerminalIssueProcessReaper(
           companyId: issues.companyId,
           identifier: issues.identifier,
           terminalAt: terminalAt.mapWith(issues.completedAt),
-        })
-        .from(issues)
-        .where(and(
-          inArray(issues.id, issueIds),
-          inArray(issues.status, TERMINAL_ISSUE_STATUSES),
-          sql`${terminalAt} <= ${terminalBefore.toISOString()}::timestamptz`,
-          sql`not exists (
+          hasLiveRun: sql<boolean>`exists (
             select 1 from ${heartbeatRuns}
             where ${eq(heartbeatRuns.companyId, issues.companyId)}
               and ${liveRun}
@@ -333,8 +340,13 @@ export function createProductionTerminalIssueProcessReaper(
                 or ${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issues.id}::text
               )
           )`,
+        })
+        .from(issues)
+        .where(and(
+          inArray(issues.id, issueIds),
+          inArray(issues.status, TERMINAL_ISSUE_STATUSES),
         ));
-      return rows.flatMap((row) => (row.terminalAt ? [{ ...row, terminalAt: row.terminalAt }] : []));
+      return rows.flatMap((row) => (row.terminalAt ? [{ ...row, terminalAt: row.terminalAt, hasLiveRun: Boolean(row.hasLiveRun) }] : []));
     },
     listLiveRunPids: async () => {
       const rows = await db

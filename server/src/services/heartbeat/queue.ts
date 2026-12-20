@@ -3624,6 +3624,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.staleIssueWakeups);
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -5005,6 +5006,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(issueComments.authorUserId, opts.requestedByActorId!), isNull(issueComments.deletedAt),
               isNull(issueComments.createdByRunId),
             )).limit(1)).length > 0;
+          // A validated explicit Retry of a stopped run (failedRunId checked by canRetryStoppedRun above)
+          // whose hold is cleared resumes its blocked assignee, as a user comment does.
+          const explicitRetryAuthorized = issue.status === "blocked" && !executionBlocker &&
+            Boolean(opts.failedRunId) && issue.assigneeAgentId === agentId && source === "on_demand" &&
+            triggerDetail === "manual" && reason === "retry_failed_run" &&
+            opts.requestedByActorType === "user" && Boolean(opts.requestedByActorId);
           const wakeEligibility = decideIssueWakeEligibility({
             agent,
             issue: reopensFromSavedMessage ? { ...issue, status: "todo" } : issue,
@@ -5017,9 +5024,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             isCurrentReviewParticipant: Boolean(nativeReviewAssignment),
             // These continuations carry host-verified authority, including bounded
             // dependency interactions and blocker-stall wakes verified above.
-            isAuthorizedExecutionContinuation: Boolean(executionBlocker || explicitContinuationAuthorized || executionReconciliationWake || failedChatRetry || durableRequest?.resumeDeferred || blockedInteractionWake),
+            isAuthorizedExecutionContinuation: Boolean(executionBlocker || explicitContinuationAuthorized || explicitRetryAuthorized || executionReconciliationWake || failedChatRetry || durableRequest?.resumeDeferred || blockedInteractionWake),
             isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
             isAuthorizedNativeStatusWake: Boolean(authorizedNativeStatusWake),
+            isAuthorizedConversationQuestionWake: isHumanAnnotationQuestionWake() && isConversation(issue) &&
+              issue.conversationAgentId === agentId && issue.conversationUserId === opts.requestedByActorId,
             isAuthorizedResumeControl: (reason === "issue_resumed" || (reason === "issue_tree_resumed" && enrichedContextSnapshot.source === "issue.tree_resume") || (reason === "task_retry" && Boolean(taskRetryActorId))) &&
               opts.requestedByActorType === "user" && source === "on_demand" &&
               triggerDetail === "manual" && issue.assigneeAgentId === agentId &&
@@ -5067,7 +5076,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const reviewAgent = issue.status === "in_review" ? classifyIssueWakeAgent(agent) : null;
             if ((reviewAgent?.isEngineering && !reviewAgent.isReviewOnly) ||
               (wakeEligibility.reason === "issue_status_blocked" && source === "on_demand" &&
-                triggerDetail === "manual" && reason === "retry_failed_run" && !failedChatRetry && !durableRequest?.resumeDeferred)) {
+                triggerDetail === "manual" && reason === "retry_failed_run" && !failedChatRetry && !durableRequest?.resumeDeferred && !explicitRetryAuthorized)) {
               return skipIneligibleWake(wakeEligibility.reason);
             }
           }

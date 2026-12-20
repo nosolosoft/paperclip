@@ -1,4 +1,4 @@
-import { and, eq, lte, ne, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import {
   approvals, issueApprovals, issueRelations, issueThreadInteractions, issues,
   type Db,
@@ -42,8 +42,8 @@ export function waitConditionSweepService(db: Db, opts: {
     ghChecksPending: opts.ghChecksPending ?? opts.deps?.ghChecksPending ?? execGhCheckRuns,
   };
 
-  async function sweep(): Promise<{ checked: number; resolved: number }> {
-    const result = { checked: 0, resolved: 0 };
+  async function sweep(): Promise<{ checked: number; resolved: number; pending: number }> {
+    const result = { checked: 0, resolved: 0, pending: 0 };
     if (!isWaitGateEnabled()) return result;
     const candidates = await db.select().from(issues).where(and(
       eq(issues.status, "blocked"),
@@ -55,6 +55,7 @@ export function waitConditionSweepService(db: Db, opts: {
         const waitFor = waitForOf(descriptor);
         if (!waitFor) continue;
         result.checked += 1;
+        result.pending += 1;
         const key = `${candidate.blockedTransitionAt?.toISOString()}:${JSON.stringify(waitFor)}`;
         const now = nowFn().getTime();
         const next = nextPoll.get(candidate.id);
@@ -101,6 +102,7 @@ export function waitConditionSweepService(db: Db, opts: {
             ? descriptor.owner.agentId : null;
           return { agentId: locked.assigneeAgentId ?? ownerAgentId };
         });
+        if (applied) result.pending -= 1;
         for (const publication of publications) publishActivity(publication);
         await executeIssuePostCommitActions(db, postCommitActions);
         if (!applied) continue;
@@ -124,15 +126,18 @@ export function waitConditionSweepService(db: Db, opts: {
 
   // Measure 2 fail-open: an owner whose self-block wake was suppressed is woken
   // once the block is older than SELF_BLOCK_FAIL_OPEN_MS (no selfBlockContext).
-  async function failOpenStaleSelfBlocks<T>(result: T): Promise<T> {
+  async function failOpenStaleSelfBlocks<T extends { pending: number }>(result: T): Promise<T> {
     if (!isWaitGateEnabled()) return result;
     const stale = await db.select().from(issues).where(and(
       eq(issues.status, "blocked"),
       sql`${issues.blockedOwnerNotifiedAt} is null`,
-      lte(issues.blockedTransitionAt, new Date(nowFn().getTime() - SELF_BLOCK_FAIL_OPEN_MS)),
       sql`${issues.unblockDescriptor} is not null`,
     ));
     for (const row of stale) {
+      const owner = row.unblockDescriptor?.owner;
+      if (!owner || owner === "board" || !("agentId" in owner)) continue;
+      if (!waitForOf(row.unblockDescriptor as IssueUnblockDescriptor | null)) result.pending += 1;
+      if (!row.blockedTransitionAt || row.blockedTransitionAt.getTime() > nowFn().getTime() - SELF_BLOCK_FAIL_OPEN_MS) continue;
       try {
         let notifiedAt: Date | null = null;
         await deliverAgentUnblockNotification({
@@ -142,7 +147,10 @@ export function waitConditionSweepService(db: Db, opts: {
           now: nowFn,
           waitGateDeps: deps,
         });
-        if (notifiedAt) await db.update(issues).set({ blockedOwnerNotifiedAt: notifiedAt }).where(eq(issues.id, row.id));
+        if (notifiedAt) {
+          await db.update(issues).set({ blockedOwnerNotifiedAt: notifiedAt }).where(eq(issues.id, row.id));
+          if (!waitForOf(row.unblockDescriptor as IssueUnblockDescriptor | null)) result.pending -= 1;
+        }
       } catch (err) {
         logger.warn({ err, issueId: row.id }, "Self-block fail-open wake failed for issue");
       }

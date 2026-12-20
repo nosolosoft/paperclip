@@ -6007,6 +6007,8 @@ describe("native external-chat response wait", () => {
       .where(eq(issues.id, fixture.issueId));
     await db.update(companyMemberships).set({ status: "active", updatedAt: new Date() })
       .where(eq(companyMemberships.principalId, fixture.userId));
+    // The fork never falls back to an arbitrary active member: the task names its responsible user.
+    await db.update(issues).set({ responsibleUserId: fixture.userId }).where(eq(issues.id, fixture.issueId));
     const heartbeat = heartbeatService(db);
     // Both passes read the task before either queues its continuation.
     let arrived = 0;

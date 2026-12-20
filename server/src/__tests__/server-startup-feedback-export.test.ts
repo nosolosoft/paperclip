@@ -17,6 +17,7 @@ import * as workspaceRecoveryWork from "../services/workspace-recovery-work.js";
 import { idleBackupWakeMarker, markIdleBackupWakeRequired } from "../services/idle-database-backup.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { decisionService, decisionRetentionService, toolAccessService, githubConnectionEventService, reconcileBuiltInAgentsOnStartup, reconcileCodexLocalManagedHomesOnStartup, reconcilePersistedRuntimeServicesOnStartup, expirePendingInteractionsOnClosedIssues } from "../services/index.js";
+import { createProductionTerminalIssueProcessReaper } from "../services/terminal-issue-process-reaper.js";
 
 import { companies, runDatabaseBackup, type Db } from "@paperclipai/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1561,25 +1562,64 @@ describe("startServer feedback export wiring", () => {
     }
   });
 
-  it("runs the stale wake janitor at startup and on its own interval without any QA/PR-merge work", async () => {
+  it("registers the stale wake janitor as demand-driven work", async () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true, heartbeatSchedulerIntervalMs: 30000 }));
-    const maintenanceTicks: Array<() => void> = [];
-    const setIntervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void, delay?: number) => {
-      if (delay === 60_000) maintenanceTicks.push(callback);
-      return { unref() {}, ref() {} } as unknown as ReturnType<typeof setInterval>;
-    }) as typeof setInterval);
+    await startServer();
+    await settleStartupHousekeeping();
+    const registration = deliveryWorkRegisterMock.mock.calls.find(([queue]) => queue === DELIVERY_QUEUES.staleIssueWakeups);
+    expect(registration).toBeDefined();
+    expect(registration![1].retryMs).toBe(60_000);
+    expect(heartbeatServiceMock.cancelStaleIssueWakeups).toHaveBeenCalled();
+  });
+
+  it("arms terminal process cleanup on a task status change without a run event", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
+    await startServer();
+    await settleStartupHousekeeping();
+    const sweep = vi.mocked(createProductionTerminalIssueProcessReaper).mock.results.at(-1)!.value.sweep;
+    const before = vi.mocked(sweep).mock.calls.length;
+    let callback: (() => void) | undefined;
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, delay?: number) => {
+      if (delay === 60 * 60 * 1000) callback = fn;
+      return { unref() {}, ref() {} } as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout);
+    try {
+      // The server is imported after module resets; use its current event bus instance.
+      const { publishLiveEvent } = await import("../services/live-events.js");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: { action: "issue.updated", details: { status: "done" } } });
+      expect(callback).toBeDefined();
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60 * 60 * 1000);
+      callback!();
+      await settleStartupHousekeeping();
+      expect(vi.mocked(sweep).mock.calls.length).toBeGreaterThan(before);
+    } finally { timer.mockRestore(); vi.restoreAllMocks(); }
+  });
+
+  it("re-arms the terminal process reaper while startup found a process still in grace, then reaps it", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
+    const sweep = vi.fn()
+      .mockResolvedValueOnce({ deferred: 1, nextDeferredAt: new Date(Date.now() + 3 * 60 * 60 * 1000), terminated: 0 })
+      .mockResolvedValue({ deferred: 0, nextDeferredAt: null, terminated: 1 });
+    vi.mocked(createProductionTerminalIssueProcessReaper).mockReturnValueOnce({ sweep } as never);
+    const realSetTimeout = globalThis.setTimeout;
+    let rearmed: (() => void) | undefined;
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, delay?: number, ...args: unknown[]) => {
+      if (delay === 10 * 60 * 1000) {
+        rearmed = fn;
+        return { unref() {}, ref() {} } as unknown as ReturnType<typeof setTimeout>;
+      }
+      return realSetTimeout(fn, delay, ...args);
+    }) as typeof setTimeout);
     try {
       await startServer();
-      await settleStartupHousekeeping(); await settleStartupHousekeeping(); await settleStartupHousekeeping();
-      const before = heartbeatServiceMock.cancelStaleIssueWakeups.mock.calls.length;
-      expect(before).toBe(1);
-      expect(maintenanceTicks.length).toBeGreaterThan(0);
-      for (const tick of maintenanceTicks) tick();
       await settleStartupHousekeeping();
-      expect(heartbeatServiceMock.cancelStaleIssueWakeups.mock.calls.length).toBeGreaterThan(before);
-    } finally {
-      setIntervalSpy.mockRestore();
-    }
+      expect(sweep).toHaveBeenCalledTimes(1);
+      expect(rearmed).toBeDefined();
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10 * 60 * 1000);
+      rearmed!();
+      await settleStartupHousekeeping();
+      expect(sweep).toHaveBeenCalledTimes(2);
+    } finally { timer.mockRestore(); vi.restoreAllMocks(); }
   });
 
   it("loads secret expiry deadlines successfully during enabled startup", async () => {

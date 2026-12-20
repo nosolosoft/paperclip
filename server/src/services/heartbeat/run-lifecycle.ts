@@ -772,7 +772,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     ensureRuntimeState,
     budgetHooks,
   } = dependencies;
-  const issueThreadInteractionsSvc = issueThreadInteractionService(db);
+  // Fork: constructing the interaction service reads relational-store markers
+  // off the db handle, so it is built lazily at each terminal transition below.
 
   function isPlanApprovalConfirmationPayload(payload: unknown) {
     const target = parseObject(parseObject(payload).target);
@@ -1234,7 +1235,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
     if (updated) {
       if (isHeartbeatRunTerminalStatus(updated.status) && previousStatus?.status !== updated.status) {
-        await issueThreadInteractionsSvc.expireRequestConfirmationsForTerminalSourceRun({
+        await issueThreadInteractionService(db).expireRequestConfirmationsForTerminalSourceRun({
           companyId: updated.companyId,
           sourceRunId: updated.id,
         });
@@ -1404,7 +1405,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
     if (updated) {
       if (isHeartbeatRunTerminalStatus(updated.status) && previousStatus?.status !== updated.status) {
-        await issueThreadInteractionsSvc.expireRequestConfirmationsForTerminalSourceRun({
+        await issueThreadInteractionService(db).expireRequestConfirmationsForTerminalSourceRun({
           companyId: updated.companyId,
           sourceRunId: updated.id,
         });

@@ -119,7 +119,7 @@ import { stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import type { Request as ExpressRequest, RequestHandler } from "express";
 import { warnIfUnsupportedNodeVersion } from "@paperclipai/shared/node-version";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
   createDb,
   ensurePostgresDatabase,
@@ -131,6 +131,7 @@ import {
   prepareEmbeddedPostgresNativeRuntime,
   reconcilePendingMigrationHistory,
   authUsers,
+  agentWakeupRequests,
   companies,
   companyMemberships,
   instanceUserRoles,
@@ -1793,19 +1794,33 @@ async function startServerWithDatabaseTeardown(
     const waitConditionWaits = waitConditionSweepService(db as unknown as Db, {
       wakeup: heartbeat.wakeup,
     });
+    let waitConditionTimer: NodeJS.Timeout | undefined;
     let waitConditionSweepInFlight = false;
-    const scheduleWaitConditionSweep = (): void => {
-      if (heartbeatSchedulerStopped || waitConditionSweepInFlight) return;
-      waitConditionSweepInFlight = true;
-      trackHeartbeatSchedulerWork(waitConditionWaits
-        .sweep()
-        .then((result) => {
-          if (result.resolved > 0) {
-            logger.info(result, "wait condition sweep changed tasks");
-          }
-        })
-        .catch((err) => logger.error({ err }, "wait condition sweep failed"))
-        .finally(() => { waitConditionSweepInFlight = false; }));
+    let waitConditionDirty = false;
+    const armWaitConditionSweep = (delay = 0): void => {
+      if (heartbeatSchedulerStopped) return;
+      if (waitConditionSweepInFlight) { waitConditionDirty = true; return; }
+      if (waitConditionTimer) {
+        if (delay !== 0) return;
+        clearTimeout(waitConditionTimer);
+      }
+      waitConditionTimer = setTimeout(() => {
+        waitConditionTimer = undefined;
+        if (heartbeatSchedulerStopped) return;
+        if (isIdleTaskDrainActive() || isWarmStandby()) { armWaitConditionSweep(WAIT_CONDITION_SWEEP_INTERVAL_MS); return; }
+        waitConditionSweepInFlight = true;
+        trackHeartbeatSchedulerWork(waitConditionWaits.sweep()
+          .then(result => {
+            if (result.resolved > 0) logger.info(result, "wait condition sweep changed tasks");
+            if (result.pending > 0) waitConditionDirty = true;
+          })
+          .catch(err => { waitConditionDirty = true; logger.error({ err }, "wait condition sweep failed"); })
+          .finally(() => {
+            waitConditionSweepInFlight = false;
+            if (waitConditionDirty) { waitConditionDirty = false; armWaitConditionSweep(WAIT_CONDITION_SWEEP_INTERVAL_MS); }
+          }));
+      }, delay);
+      waitConditionTimer.unref();
     };
     // Hold the drain slot during recovery so no job is claimed before stale
     // `running` rows from a previous process are requeued.
@@ -1883,40 +1898,41 @@ async function startServerWithDatabaseTeardown(
     const terminalIssueProcessSweepIntervalMs = 5 * 60 * 1000;
     let lastTerminalIssueProcessSweepAt = 0;
     let terminalIssueProcessSweepInFlight = false;
+    let terminalIssueProcessTimer: NodeJS.Timeout | undefined;
+    // Arming is per-process: this install runs a single controller, so process-local events suffice.
+    const armTerminalIssueProcessSweep = (delay: number) => {
+      if (heartbeatSchedulerStopped || terminalIssueProcessTimer) return;
+      terminalIssueProcessTimer = setTimeout(() => {
+        terminalIssueProcessTimer = undefined;
+        scheduleTerminalIssueProcessSweep();
+      }, delay);
+      terminalIssueProcessTimer.unref();
+    };
     const scheduleTerminalIssueProcessSweep = () => {
-      if (isIdleTaskDrainActive() || heartbeatSchedulerStopped || terminalIssueProcessSweepInFlight) return;
-      if (Date.now() - lastTerminalIssueProcessSweepAt < terminalIssueProcessSweepIntervalMs) return;
+      if (heartbeatSchedulerStopped) return;
+      if (isIdleTaskDrainActive() || isWarmStandby() || terminalIssueProcessSweepInFlight) { armTerminalIssueProcessSweep(terminalIssueProcessSweepIntervalMs); return; }
+      const remaining = terminalIssueProcessSweepIntervalMs - (Date.now() - lastTerminalIssueProcessSweepAt);
+      if (remaining > 0) { armTerminalIssueProcessSweep(remaining); return; }
       lastTerminalIssueProcessSweepAt = Date.now();
       terminalIssueProcessSweepInFlight = true;
       trackHeartbeatSchedulerWork(terminalIssueProcessReaper
         .sweep()
         .then((result) => {
           if (result.terminated > 0) logger.info(result, "terminal issue process reaper terminated leftover processes");
+          if (result.terminated > 0 && result.deferred === 0) armTerminalIssueProcessSweep(terminalIssueProcessSweepIntervalMs);
+          if (result.deferred > 0) {
+            // Re-arm until nothing is deferred: at the earliest grace expiry, at most 10 minutes out.
+            const untilExpiry = result.nextDeferredAt ? result.nextDeferredAt.getTime() - Date.now() : Infinity;
+            armTerminalIssueProcessSweep(Math.max(1_000, Math.min(untilExpiry, 10 * 60 * 1000)));
+          }
         })
         .catch((err) => {
+          armTerminalIssueProcessSweep(terminalIssueProcessSweepIntervalMs);
           logger.error({ err }, "terminal issue process reaper failed");
         })
         .finally(() => { terminalIssueProcessSweepInFlight = false; }));
     };
-    // Fork: upstream split tickTimers into agent-timer / monitor owners and
-    // dropped the general stale wake-receipt janitor from production. Run it
-    // as its own self-throttled sweep (previously part of the combined tick).
     const FORK_MAINTENANCE_SWEEP_INTERVAL_MS = 60_000;
-    let staleIssueWakeupSweepInFlight = false;
-    const scheduleStaleIssueWakeupSweep = () => {
-      if (isIdleTaskDrainActive() || heartbeatSchedulerStopped || isWarmStandby() || staleIssueWakeupSweepInFlight) return;
-      staleIssueWakeupSweepInFlight = true;
-      trackHeartbeatSchedulerWork((async () => {
-        if ((await heartbeat.resolveSchedulingSuppression()).suppressed) return;
-        if (isIdleTaskDrainActive() || heartbeatSchedulerStopped || isWarmStandby()) return;
-        const cancelled = await heartbeat.cancelStaleIssueWakeups(new Date());
-        if (cancelled > 0) logger.info({ cancelled }, "stale issue wakeup janitor cancelled receipts");
-      })()
-        .catch((err) => {
-          logger.error({ err }, "stale issue wakeup janitor failed");
-        })
-        .finally(() => { staleIssueWakeupSweepInFlight = false; }));
-    };
     const gitRestorePointWorker = registerGitRestorePointWork(deliveryWork, gitRestorePointRetentionService(db as any, {
       storage: storageService,
       retentionDays: config.gitRestorePointRetentionDays,
@@ -2339,27 +2355,37 @@ async function startServerWithDatabaseTeardown(
       // Fork: run one initial sweep at scheduler start; further ticks only arm
       // while QA merge-gate or PR merge-wait work is active.
       runForkSchedulerTick();
-      // Wait-condition sweep: a plain interval, because a newly blocked issue
-      // with `waitFor` can appear at any time and must not depend on pending flags.
-      const waitConditionTimer = setInterval(() => {
-        if (isIdleTaskDrainActive() || isWarmStandby()) return;
-        scheduleWaitConditionSweep();
-      }, WAIT_CONDITION_SWEEP_INTERVAL_MS);
-      waitConditionTimer.unref();
-      // Fork: the stale-wake janitor and terminal-process reaper must run on a plain
-      // interval, independent of pending QA/PR-merge work (which alone arms
-      // runForkSchedulerTick). Both are self-guarded (idle drain, warm standby,
-      // suppression, no overlap); the terminal sweep self-throttles to its own interval.
-      const maintenanceSweepTimer = setInterval(() => {
-        scheduleStaleIssueWakeupSweep();
-        scheduleTerminalIssueProcessSweep();
-      }, FORK_MAINTENANCE_SWEEP_INTERVAL_MS);
-      maintenanceSweepTimer.unref();
-      scheduleStaleIssueWakeupSweep();
+      armWaitConditionSweep();
+      const unsubscribeWaitConditionEvents = subscribeAllCompanyLiveEvents(event => {
+        if (event.type === "activity.logged" && event.payload.action === "issue.updated") armWaitConditionSweep();
+      });
+      // Reconcile on startup and after committed wake admissions; leave no timer
+      // armed once the durable queue is empty.
+      const staleWakeWorker = deliveryWork.register(DELIVERY_QUEUES.staleIssueWakeups, {
+        retryMs: FORK_MAINTENANCE_SWEEP_INTERVAL_MS,
+        run: async () => {
+          if ((await heartbeat.resolveSchedulingSuppression()).suppressed) return;
+          await heartbeat.cancelStaleIssueWakeups(new Date());
+        },
+        hasPending: async () => (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(and(inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+            isNull(agentWakeupRequests.runId))).limit(1)).length > 0,
+      });
+      const unsubscribeStaleWakeRunEvents = subscribeAllCompanyLiveEvents(event => {
+        if (event.type === "heartbeat.run.status" && ["succeeded", "failed", "cancelled", "interrupted", "queued"].includes(String(event.payload.status))) staleWakeWorker.wake();
+        if (event.type === "heartbeat.run.status" && ["succeeded", "failed", "cancelled", "interrupted"].includes(String(event.payload.status))) scheduleTerminalIssueProcessSweep();
+        if (event.type === "activity.logged" && event.payload.action === "issue.updated") {
+          const details = event.payload.details as { status?: unknown; changes?: { status?: { to?: unknown } } } | null;
+          const status = details?.status ?? details?.changes?.status?.to;
+          if (status === "done" || status === "cancelled") armTerminalIssueProcessSweep(60 * 60 * 1000);
+        }
+      });
       server.on("close", () => {
         clearTimeout(forkSchedulerTimer);
-        clearInterval(waitConditionTimer);
-        clearInterval(maintenanceSweepTimer);
+        clearTimeout(waitConditionTimer);
+        unsubscribeWaitConditionEvents();
+        clearTimeout(terminalIssueProcessTimer);
+        unsubscribeStaleWakeRunEvents();
       });
     };
     // Same order as before: recovery passes, then housekeeping, then the

@@ -365,9 +365,8 @@ describePostgres("already available connection requests", () => {
     expect((await db.select().from(connectionIntentDeliveries))[0].deliveredAt).not.toBeNull();
     await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: run.id, agentId: f.agentId,
       seq: 2, eventType: "adapter.invoke" });
-    // Fork: a never-started queued legacy run keeps its bootstrap proof (no provider work),
-    // so only the started variant needs reconciliation once execution evidence appears.
-    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, cancelled)).toBe(status === "running");
+    // Retained dispatch evidence overrides the earlier never-started receipt.
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, cancelled)).toBe(true);
   });
 
   it("does not let an old delivery complete after cancellation rearms its continuation", async () => {

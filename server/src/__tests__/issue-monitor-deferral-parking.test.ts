@@ -7,6 +7,7 @@ import {
   agentWakeupRequests,
   agents,
   companies,
+  companyMemberships,
   companySkills,
   costEvents,
   createDb,
@@ -28,6 +29,7 @@ import { heartbeatService } from "../services/heartbeat.ts";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { parseIssueExecutionState } from "../services/issue-execution-policy.ts";
+import { seedResponsibleUserMembership } from "./helpers/responsible-user.js";
 
 vi.mock("../services/company-skills.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/company-skills.js")>();
@@ -87,6 +89,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
     await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(companySkills);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   });
 
@@ -114,6 +117,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
       requireBoardApprovalForNewAgents: false,
       defaultResponsibleUserId: "responsible-user",
     });
+    await seedResponsibleUserMembership(db, companyId);
 
     await db.insert(agents).values({
       id: agentId,
@@ -244,6 +248,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
         checked: 0,
         enqueued: 0,
         skipped: 0,
+        staleIssueWakeupsCancelled: 0,
       });
     }
 
@@ -324,6 +329,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
       checked: 0,
       enqueued: 0,
       skipped: 0,
+      staleIssueWakeupsCancelled: 0,
     });
     const [parked] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(parked!.updatedAt).toEqual(seededUpdatedAt);
@@ -380,6 +386,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
       checked: 0,
       enqueued: 0,
       skipped: 0,
+      staleIssueWakeupsCancelled: 0,
     });
 
     expect(await heartbeat.tickTimers(timeoutAt)).toMatchObject({ checked: 1, enqueued: 0, skipped: 1 });
@@ -426,6 +433,7 @@ describeEmbeddedPostgres("issue monitor deferral parking", () => {
       checked: 0,
       enqueued: 0,
       skipped: 0,
+      staleIssueWakeupsCancelled: 0,
     });
     const [parkedWakeOwner] = await db.select().from(issues).where(eq(issues.id, wakeOwnerFixture.issueId));
     expect(parkedWakeOwner!.updatedAt).toEqual(wakeSeededUpdatedAt);

@@ -38,8 +38,8 @@ function createHarness(processes: RunTaggedProcess[], overrides: Partial<Termina
     sleep: async () => undefined,
     forceAfterMs: 0,
     listRunTaggedProcesses: async () => processes,
-    listReapableIssues: async (issueIds): Promise<ReapableIssue[]> => issueIds.includes(DONE_ISSUE)
-      ? [{ id: DONE_ISSUE, companyId: "company", identifier: "NSS-1", terminalAt: TERMINAL_AT }]
+    listTerminalIssues: async (issueIds): Promise<ReapableIssue[]> => issueIds.includes(DONE_ISSUE)
+      ? [{ id: DONE_ISSUE, companyId: "company", identifier: "NSS-1", terminalAt: TERMINAL_AT, hasLiveRun: false }]
       : [],
     listLiveRunPids: async () => [],
     readStartTicks: async (pid) => alive.get(pid) ?? null,
@@ -71,21 +71,36 @@ describe("terminal issue process reaper", () => {
 
     expect(signals).toEqual([[100, "SIGTERM"], [101, "SIGTERM"]]);
     expect(recorded).toEqual([{ issueId: DONE_ISSUE, pids: [100, 101], forceKilled: 0 }]);
-    expect(result).toEqual({ tagged: 6, issues: 1, terminated: 2, forceKilled: 0, dryRun: 0 });
+    expect(result).toEqual({ tagged: 6, issues: 1, terminated: 2, forceKilled: 0, dryRun: 0, deferred: 0, nextDeferredAt: null });
   });
 
-  it("asks for issues that have been terminal for the whole grace window", async () => {
-    let asked: Date | null = null;
-    const { reaper } = createHarness([taggedProcess(100)], {
-      listReapableIssues: async (_issueIds, terminalBefore) => {
-        asked = terminalBefore;
-        return [];
-      },
+  it("defers processes of an issue still in its grace period and reports the earliest expiry", async () => {
+    const terminalAt = new Date("2026-11-12T17:30:00.000Z");
+    const { reaper, signals } = createHarness([taggedProcess(100), taggedProcess(101)], {
+      listTerminalIssues: async () => [{ id: DONE_ISSUE, companyId: "company", identifier: "NSS-1", terminalAt, hasLiveRun: false }],
     });
 
-    await reaper.sweep();
+    const result = await reaper.sweep();
 
-    expect(asked).toEqual(new Date("2026-11-12T17:00:00.000Z"));
+    expect(signals).toEqual([]);
+    expect(result).toMatchObject({ terminated: 0, deferred: 2, nextDeferredAt: new Date("2026-11-12T18:30:00.000Z") });
+  });
+
+  it("defers processes of a terminal issue that still has a live run without an expiry", async () => {
+    const { reaper, signals } = createHarness([taggedProcess(100)], {
+      listTerminalIssues: async () => [{ id: DONE_ISSUE, companyId: "company", identifier: "NSS-1", terminalAt: TERMINAL_AT, hasLiveRun: true }],
+    });
+
+    const result = await reaper.sweep();
+
+    expect(signals).toEqual([]);
+    expect(result).toMatchObject({ deferred: 1, nextDeferredAt: null });
+  });
+
+  it("does not count processes of open issues as deferred", async () => {
+    const { reaper } = createHarness([taggedProcess(200, { issueId: OPEN_ISSUE })]);
+
+    expect(await reaper.sweep()).toMatchObject({ deferred: 0, nextDeferredAt: null });
   });
 
   it("signals nothing in a dry run", async () => {

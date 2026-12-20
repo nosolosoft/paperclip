@@ -62,14 +62,14 @@ describeDatabase("wait condition sweep and queue gate", () => {
     const service = waitConditionSweepService(db, { wakeup, now: () => new Date(now) });
     const { issueId, agentId, lockPath } = await withHeldLock(async (path) => {
       const seeded = await seed({ condition: { kind: "lockFile", path } });
-      await service.sweep();
+      expect((await service.sweep()).pending).toBeGreaterThan(0);
       expect((await row(seeded.issueId)).status).toBe("blocked");
       expect(wakeup).not.toHaveBeenCalled();
       return { ...seeded, lockPath: path };
     });
     expect(lockPath).toBeTruthy();
     now += 301_000;
-    await service.sweep();
+    expect((await service.sweep()).pending).toBe(0);
     expect((await row(issueId)).status).toBe("todo");
     expect((await row(issueId)).unblockDescriptor).toBeNull();
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
@@ -77,6 +77,11 @@ describeDatabase("wait condition sweep and queue gate", () => {
     expect(comments[0]!.body).toContain("Wait condition met");
     expect(wakeup).toHaveBeenCalledTimes(1);
     expect(wakeup).toHaveBeenCalledWith(agentId, expect.objectContaining({ reason: "issue_blockers_resolved" }));
+    await withHeldLock(async path => {
+      const next = await seed({ condition: { kind: "lockFile", path } });
+      expect((await service.sweep()).pending).toBeGreaterThan(0);
+      await db.update(issues).set({ status: "todo", unblockDescriptor: null }).where(eq(issues.id, next.issueId));
+    });
   });
 
   it("unblocks when the 14h default ceiling passes even though the lock is still held", async () => {

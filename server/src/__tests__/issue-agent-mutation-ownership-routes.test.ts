@@ -419,7 +419,7 @@ function createRunContextDb(
       return rowsForSelection(selection, chatBindingQuery, settledRecoveryQuery);
     };
     const whereResult = {
-      orderBy: vi.fn((): unknown => policyTable ? whereResult : Promise.resolve([])),
+      orderBy: vi.fn((): unknown => policyTable ? whereResult : Object.assign(Promise.resolve([]), { limit: vi.fn(async () => []) })),
       limit: vi.fn(() => ({
         then: async (resolve: (limitedRows: unknown[]) => unknown) => resolve(await selectedRows()),
         for: vi.fn(() => ({
@@ -3708,7 +3708,7 @@ describe("agent issue mutation checkout ownership", () => {
       const buildQuery = (selection: Record<string, unknown>) => {
         const rows = rowsForSelection(selection);
         const whereResult = {
-          orderBy: vi.fn(async () => []),
+          orderBy: vi.fn(() => Object.assign(Promise.resolve([]), { limit: vi.fn(async () => []) })),
           limit: vi.fn(() => ({
             then: async (resolve: (limitedRows: unknown[]) => unknown) => resolve(rows),
           })),

@@ -94,7 +94,7 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     const workspace = await realizeExecutionWorkspace({ base, issue: { id: issueId, identifier: "GC-1", title: "Fixture" }, agent: { id: null, name: "Fixture", companyId },
       config: { workspaceStrategy: { type: "git_worktree", branchTemplate: "fixture-task", worktreeParentDir: nested ? path.join(baseCwd, ".paperclip", "worktrees") : path.join(location, "worktrees"), baseRef: "origin/main" } }, skipHostProvision: true });
     await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, projectId, sourceIssueId: issueId, mode: "isolated_workspace", strategyType: "git_worktree", name: "Fixture", status: "active",
-      providerType: "local_fs", cwd: workspace.cwd, providerRef: workspace.cwd, repoUrl, baseRef: "origin/main", branchName: workspace.branchName,
+      providerType: "git_worktree", cwd: workspace.cwd, providerRef: workspace.cwd, repoUrl, baseRef: "origin/main", branchName: workspace.branchName,
       metadata: { createdByRuntime: workspace.branchCreatedByRuntime, gitBranchOwnershipVersion: 1, baseRefSha: workspace.baseRefSha,
         ...(managed ? {} : { isolatedRemoteSource: { schema: "paperclip.isolated-remote-source.v1", companyId, issueId, repoUrl } }) } });
     await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, issueId));
@@ -1518,7 +1518,7 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
       const siblingBranch = git(f.sibling.cwd, "symbolic-ref", "HEAD");
       const nestedPath = await real(f.nested.cwd);
       const row = await f.row();
-      const cleanup = await cleanupExecutionWorkspaceArtifacts({ workspace: { ...row, providerType: "git_worktree", metadata: {} },
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({ workspace: { ...row, providerType: "local_fs", metadata: { createdByRuntime: true } },
         runCleanupCommands: false });
       expect(cleanup).toMatchObject({ cleaned: true, warnings: [] });
       expect(await exists(f.cwd)).toBe(false);

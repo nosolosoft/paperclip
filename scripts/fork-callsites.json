@@ -1,0 +1,173 @@
+{
+  "_comment": "Fork-owned symbols that must keep at least one real caller. Fields: symbol (matched with git grep -w -F), definedIn (file(s) excluded from the search), minCallers (default 1), mustAppearIn (optional files that must mention the symbol, for startup wiring), ignoreFiles (optional barrels/re-exports that do not count as callers), note.",
+  "entries": [
+    {
+      "symbol": "cancelStaleIssueWakeups",
+      "definedIn": "server/src/services/heartbeat/run-control.ts",
+      "mustAppearIn": ["server/src/index.ts", "server/src/services/heartbeat/scheduling.ts"],
+      "note": "stale issue wake cancellation, run by the staleIssueWakeups queue worker and the scheduler tick"
+    },
+    {
+      "symbol": "DELIVERY_QUEUES.staleIssueWakeups",
+      "definedIn": "server/src/services/delivery-work-notifications.ts",
+      "mustAppearIn": ["server/src/index.ts", "server/src/services/heartbeat/queue.ts"],
+      "note": "queue must be registered at startup (index.ts) and notified from the wake queue"
+    },
+    {
+      "symbol": "qaMergeGateService",
+      "definedIn": "server/src/services/qa-merge-gate.ts",
+      "ignoreFiles": ["server/src/services/index.ts"],
+      "mustAppearIn": ["server/src/index.ts"],
+      "note": "paperclip/qa merge gate scheduler"
+    },
+    {
+      "symbol": "qaBaseWatcherService",
+      "definedIn": "server/src/services/qa-base-watcher.ts",
+      "mustAppearIn": ["server/src/index.ts"],
+      "note": "base-branch watcher scheduler"
+    },
+    {
+      "symbol": "qaIntegrationRunnerService",
+      "definedIn": "server/src/services/qa-integration-runner.ts",
+      "mustAppearIn": ["server/src/index.ts"],
+      "note": "QA integration runner scheduler"
+    },
+    {
+      "symbol": "pullRequestMergeWaitService",
+      "definedIn": "server/src/services/pull-request-merge-waits.ts",
+      "mustAppearIn": ["server/src/index.ts"],
+      "note": "PR merge wait sweep scheduler"
+    },
+    {
+      "symbol": "waitConditionSweepService",
+      "definedIn": "server/src/services/wait-condition-sweep.ts",
+      "mustAppearIn": ["server/src/index.ts"],
+      "note": "unblockDescriptor.waitFor sweep scheduler"
+    },
+    {
+      "symbol": "createProductionTerminalIssueProcessReaper",
+      "definedIn": "server/src/services/terminal-issue-process-reaper.ts",
+      "mustAppearIn": ["server/src/index.ts"],
+      "note": "kills run-tagged processes of terminal issues"
+    },
+    {
+      "symbol": "decideIssueWakeEligibility",
+      "definedIn": "server/src/modules/wake-queue/domain/eligibility.ts",
+      "ignoreFiles": ["server/src/modules/wake-queue/index.ts"],
+      "note": "wake eligibility rules for blocked issues"
+    },
+    {
+      "symbol": "classifyStagedQaAgent",
+      "definedIn": "server/src/services/qa-routing.ts",
+      "note": "QA stage classification used by wake eligibility"
+    },
+    {
+      "symbol": "resolveQaRoutingFromProjectPolicy",
+      "definedIn": "server/src/services/qa-routing.ts",
+      "note": "project qaPolicy routing used by issues route and plugin host"
+    },
+    {
+      "symbol": "isVerifiedSourceScopedRecoveryWake",
+      "definedIn": "server/src/services/heartbeat-source-scoped-recovery.ts",
+      "note": "source-scoped recovery wake verification in the wake queue"
+    },
+    {
+      "symbol": "isWaitConditionPending",
+      "definedIn": "server/src/services/wait-gate.ts",
+      "note": "wait-gate check before automatic wakes"
+    },
+    {
+      "symbol": "evaluateWaitFor",
+      "definedIn": "server/src/services/wait-gate.ts",
+      "note": "wait condition evaluation used by the sweep and routable-blocked"
+    },
+    {
+      "symbol": "githubCiRecoveryService",
+      "definedIn": "server/src/services/github-ci-recovery.ts",
+      "ignoreFiles": ["server/src/services/index.ts"],
+      "note": "GitHub CI recovery used by its route"
+    },
+    {
+      "symbol": "githubCiRecoveryRoutes",
+      "definedIn": "server/src/routes/github-ci-recovery.ts",
+      "ignoreFiles": ["server/src/routes/index.ts"],
+      "mustAppearIn": ["server/src/app.ts"],
+      "note": "route must be mounted in app.ts"
+    },
+    {
+      "symbol": "resolveQaMergeGateAncestry",
+      "definedIn": "server/src/services/qa-merge-gate-github.ts",
+      "note": "PR ancestry lookup for the merge gate"
+    },
+    {
+      "symbol": "findConflictRoots",
+      "definedIn": "server/src/services/qa-merge-gate-chains.ts",
+      "note": "conflict chain roots for the merge gate"
+    },
+    {
+      "symbol": "collectPullRequestMigrations",
+      "definedIn": "server/src/services/qa-migration-collisions.ts",
+      "note": "migration collision detection for the merge gate"
+    },
+    {
+      "symbol": "findLatestRun",
+      "definedIn": "server/src/services/qa-integration-runs.ts",
+      "note": "QA integration run lookup used by the merge gate"
+    },
+    {
+      "symbol": "enqueueRun",
+      "definedIn": "server/src/services/qa-integration-runs.ts",
+      "note": "QA integration run enqueue used by the merge gate"
+    },
+    {
+      "symbol": "normalizeRepositoryIdentityForWorkspaceSelection",
+      "definedIn": "server/src/services/repository-identity.ts",
+      "note": "host/owner/repo normalised repo identity for workspace selection (https vs ssh)"
+    },
+    {
+      "symbol": "pinIssueWorkspaceToLinkedPullRequest",
+      "definedIn": "server/src/services/issue-pull-request-workspace.ts",
+      "note": "PR-branch workspace pin"
+    },
+    {
+      "symbol": "validateResponsibleUser",
+      "definedIn": "server/src/services/responsible-user.ts",
+      "note": "responsible user validation for agent keys and issues"
+    },
+    {
+      "symbol": "listOrphanedAgentApiKeys",
+      "definedIn": "server/src/services/agent-api-key-responsibility.ts",
+      "note": "orphaned agent API key listing in the agents route"
+    },
+    {
+      "symbol": "extractExplicitAcceptanceCriteria",
+      "definedIn": "server/src/services/acceptance-criteria.ts",
+      "note": "acceptance criteria extraction for issues and continuation summaries"
+    },
+    {
+      "symbol": "boundedRunResultText",
+      "definedIn": "server/src/services/heartbeat-result-prefix.ts",
+      "note": "bounded run result text SQL helper"
+    },
+    {
+      "symbol": "inspectExternalWorkspaceUse",
+      "definedIn": "server/src/services/workspace-external-use.ts",
+      "note": "external workspace use check before reaping"
+    },
+    {
+      "symbol": "execGhCheckRuns",
+      "definedIn": "server/src/services/wait-gate.ts",
+      "note": "gh check-runs probe for wait conditions"
+    },
+    {
+      "symbol": "ProjectQaPolicyControl",
+      "definedIn": "ui/src/components/ProjectQaPolicyControl.tsx",
+      "note": "project QA policy editor mounted in project properties"
+    },
+    {
+      "symbol": "evaluateQueueSupervisorSnapshot",
+      "definedIn": "server/src/services/queue-supervisor.ts",
+      "note": "queue supervisor evaluation; only the dry-run script calls it today"
+    }
+  ]
+}

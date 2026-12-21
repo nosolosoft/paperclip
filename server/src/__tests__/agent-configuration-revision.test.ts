@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { resolveAgentAppearance } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
+import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { redactAgentAdapterConfig } from "../redaction.js";
 import { resolveDefaultSecretsKeyFilePath } from "../home-paths.js";
 
@@ -51,6 +52,19 @@ describe("agent configuration revisions and redactions", () => {
     for (const patch of [{ name: "Renamed" }, { budgetMonthlyCents: 2 }, { adapterConfig: { ...agent.adapterConfig, model: "new" } }]) {
       expect(agentConfigurationRevision({ ...agent, ...patch })).not.toBe(agentConfigurationRevision(agent));
     }
+  });
+
+  it("gives a stored CEO row and its presented form one revision while detecting effective permission changes", () => {
+    const ceo = { ...agent, role: "ceo" as const };
+    const ceoHiringDeniedBy = { actorType: "user", actorId: "board", at: "2026-01-01T00:00:00.000Z" };
+    for (const permissions of [{}, { canCreateAgents: false }, { canCreateAgents: true }, { canCreateAgents: false, ceoHiringDeniedBy }, { trustPreset: "low_trust_review" }]) {
+      const presented = normalizeAgentPermissions(permissions, { role: "ceo" });
+      expect(agentConfigurationRevision({ ...ceo, permissions })).toBe(agentConfigurationRevision({ ...ceo, permissions: presented }));
+    }
+    for (const permissions of [{ canCreateAgents: false, ceoHiringDeniedBy }, { trustPreset: "low_trust_review" }, { canCreateSkills: false }]) {
+      expect(agentConfigurationRevision({ ...ceo, permissions })).not.toBe(agentConfigurationRevision(ceo));
+    }
+    expect(agentConfigurationRevision({ ...agent, permissions: { canCreateAgents: true } })).not.toBe(agentConfigurationRevision(agent));
   });
 
   it("preserves redacted secrets while changing another key and permits explicit removal", () => {

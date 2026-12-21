@@ -225,6 +225,8 @@ if (process.argv.includes('--acp-fixture')) {
         }
         const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, authority.workspaceId));
         expect(readRemoteWorkspaceAuthority(workspace.metadata)).toMatchObject({ writerRunId: null, dirty: false });
+        // The synthetic provider leaves a pathless review which auto-blocks; reopen before the follow-up.
+        await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
         const comment = await issueService(db).addComment(issueId, "Confirm the file still exists.", { userId });
         const followup = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
           payload: { issueId }, contextSnapshot: { issueId, wakeCommentId: comment.id } });

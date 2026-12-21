@@ -2184,7 +2184,7 @@ function StreamlinedIssuesList({
           issues={filtered}
           projectById={projectById}
           agents={agents}
-          showProjects={visibleIssueColumnSet.has("project")}
+          showProjects
           liveIssueIds={liveIssueIds}
           compactCards={boardCompactCards}
           collapsedStatuses={boardCollapsedStatuses}

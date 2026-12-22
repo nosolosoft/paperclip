@@ -21,13 +21,10 @@ Fork-contract tests live in `server/src/fork-contracts/*.fork.test.ts` and
 `ui/src/fork-contracts/*.fork.test.tsx` and **must fail on the pristine upstream
 tag** (or with the fork fix reverted in a side worktree) and pass here.
 
-> **Known gap:** the default **Coordinator** sidebar does not show live
-> tasks/projects. `ui/src/fork-contracts/sidebar-live-tasks.fork.test.tsx` pins
-> the intended behaviour with `it.fails` (live runs + project names in
-> `CoordinatorSidebar`). Classic sidebar has it (`Sidebar.tsx` →
-> `SidebarRecentTasks` via `heartbeatsApi.liveRunsForCompany`); Coordinator
-> (`ui/src/components/CoordinatorSidebar.tsx`, `ui/src/lib/coordinator-recents.ts`)
-> does not. Drop `.fails` the day it is wired.
+> **Known limits:** the supported left sidebar is the **classic** one. Its
+> Recent Tasks list holds the viewer's recent tasks: a live run marks an entry
+> as live but does not add a task the viewer has not opened or taken part in.
+> The Coordinator sidebar shows neither live runs nor each task's project.
 
 ## Wake queue & eligibility
 
@@ -80,7 +77,7 @@ tag** (or with the fork fix reverted in a side worktree) and pass here.
 | Feature | Purpose | Entry points | Guarding test |
 |---|---|---|---|
 | Kanban project label | Every board card shows its project, even with default columns (`status,id,updated` — no project column) | `ui/src/components/IssuesList.tsx`, `LegacyIssuesList.tsx`, `KanbanBoard.tsx` | `ui/src/fork-contracts/kanban-project-label.fork.test.tsx` |
-| Sidebar live tasks | Left sidebar lists tasks with live runs, each with its project. **KNOWN GAP on default Coordinator sidebar — see header** | Classic: `ui/src/components/Sidebar.tsx` → `SidebarRecentTasks.tsx`. Coordinator: `CoordinatorSidebar.tsx`, `ui/src/lib/coordinator-recents.ts` | `ui/src/fork-contracts/sidebar-live-tasks.fork.test.tsx` (`it.fails` until wired) |
+| Sidebar live tasks | Classic left sidebar: each Recent Tasks entry shows its project, and tasks with live runs are marked live | `ui/src/components/Sidebar.tsx` -> `SidebarRecentTasks.tsx` (`useRecentTaskProjects`), `SidebarNavItem.tsx` (`description`) | `ui/src/fork-contracts/sidebar-live-tasks.fork.test.tsx` |
 
 ## Adapters & local tooling
 

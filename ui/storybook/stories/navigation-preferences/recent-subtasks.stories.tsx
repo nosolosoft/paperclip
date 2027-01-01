@@ -71,6 +71,7 @@ const meta = {
       { path: `/api/companies/${companyId}/chats`, read: () => [] },
       { path: `/api/companies/${companyId}/projects`, read: () => [] },
       { path: `/api/companies/${companyId}/issues/chat-bootstrap`, read: () => ({ items: [] }) },
+      { path: `/api/companies/${companyId}/issues`, read: () => [] },
     ]);
     return () => {
       fixture.cleanup();

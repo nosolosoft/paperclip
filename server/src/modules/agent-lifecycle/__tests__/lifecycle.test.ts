@@ -134,6 +134,62 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await request(foreign).patch(`/api/agents/${agent.id}`).send({ title: "Denied", expectedConfigurationRevision: saved.body.configurationRevision }).expect(404);
   });
 
+  const ceoHiringDeniedBy = { actorType: "user", actorId: "board", at: "2026-01-01T00:00:00.000Z" };
+  it.each([
+    ["no recorded permissions", {}, true],
+    ["an unrecorded hiring restriction", { canCreateAgents: false }, true],
+    ["explicit hiring", { canCreateAgents: true }, true],
+    ["a board hiring restriction", { canCreateAgents: false, ceoHiringDeniedBy }, false],
+    ["the low-trust preset", { trustPreset: "low_trust_review" }, false],
+  ])("saves the configuration of a CEO with %s without changing its permissions", async (_name, permissions, canCreateAgents) => {
+    const [ceo] = await db.insert(agents).values({ companyId, name: "CEO", role: "ceo", adapterType: "process",
+      adapterConfig: { command: "echo" }, permissions }).returning();
+    function app(actor: Express.Request["actor"]) {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => { req.actor = actor; next(); });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler); return app;
+    }
+    const url = `/api/agents/${ceo.id}`;
+    const board = app({ type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] });
+    const loaded = await request(board).get(`${url}/configuration`).expect(200);
+    expect(loaded.body.permissions.canCreateAgents).toBe(canCreateAgents);
+
+    const saved = await request(board).patch(url).send({ title: "Chief", expectedConfigurationRevision: loaded.body.configurationRevision });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect(await current(ceo.id)).toMatchObject({ title: "Chief" });
+    expect((await current(ceo.id)).permissions).toEqual(permissions);
+    const reloaded = await request(board).get(`${url}/configuration`).expect(200);
+    expect(reloaded.body.permissions).toEqual(loaded.body.permissions);
+    expect(reloaded.body.configurationRevision).toBe(saved.body.configurationRevision);
+
+    // The first edit is a real change, so its revision is stale in the route and under the write lock.
+    const stale = loaded.body.configurationRevision;
+    await request(board).patch(url).send({ name: "Stale", expectedConfigurationRevision: stale }).expect(409);
+    await expect(createAgentLifecycle(db).updateConfiguration(ceo.id, { name: "Stale" }, { expectedConfigurationRevision: stale }))
+      .rejects.toMatchObject({ status: 409 });
+
+    const fresh = saved.body.configurationRevision;
+    const [worker] = await db.insert(agents).values({ companyId, name: "Worker", adapterType: "process" }).returning();
+    await request(app({ type: "agent", agentId: worker.id, companyId, source: "agent_key" })).patch(url)
+      .send({ title: "Denied", expectedConfigurationRevision: fresh }).expect(403);
+    await request(app({ type: "board", source: "session", userId: "outsider", companyIds: [], memberships: [] })).patch(url)
+      .send({ title: "Denied", expectedConfigurationRevision: fresh }).expect(404);
+    await request(board).patch(url).send({ permissions: { canCreateAgents: true }, expectedConfigurationRevision: fresh }).expect(400);
+    const final = await current(ceo.id);
+    expect(final).toMatchObject({ name: "CEO", title: "Chief" });
+    expect(final.permissions).toEqual(permissions);
+  });
+
+  it("rejects a CEO configuration save when the effective hiring permission changed since it was read", async () => {
+    const [ceo] = await db.insert(agents).values({ companyId, name: "CEO", role: "ceo", adapterType: "process", permissions: {} }).returning();
+    const read = (await agentConfiguration(db).getById(ceo.id))!;
+    const expectedConfigurationRevision = agentConfigurationRevision(read);
+    await db.update(agents).set({ permissions: { canCreateAgents: false, ceoHiringDeniedBy } }).where(eq(agents.id, ceo.id));
+    await expect(createAgentLifecycle(db).updateConfiguration(ceo.id, { title: "Stale" }, { expectedConfigurationRevision }))
+      .rejects.toMatchObject({ status: 409 });
+    expect((await current(ceo.id)).title).toBeNull();
+  });
+
   it("maps existing states without starting setup or clearing pause reasons", async () => {
     const rows = await db.insert(agents).values(["idle", "running", "error", "paused", "pending_approval", "terminated"].map(status => ({
       companyId, name: status, status, pauseReason: status === "paused" ? "budget" : null,

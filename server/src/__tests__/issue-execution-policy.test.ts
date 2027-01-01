@@ -2321,4 +2321,168 @@ describe("review round circuit breaker", () => {
       changesRequestedCount: 1,
     });
   });
+
+  it("reviews a new delivery when the implementer already holds an escalated review, keeping the round count", () => {
+    const result = applyIssueExecutionPolicyTransition({
+      issue: reviewPendingIssue(
+        { status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null },
+        { currentParticipant: { type: "user", userId: boardUserId }, changesRequestedCount: 3 },
+      ),
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+
+    expect(result.patch.assigneeAgentId).toBe(qaAgentId);
+    expect(result.patch.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: reviewStageId,
+      currentParticipant: { type: "agent", agentId: qaAgentId },
+      changesRequestedCount: 3,
+    });
+  });
+});
+
+describe("QA evidence held by an approval stage", () => {
+  const policy = twoStagePolicy();
+  const [reviewStage, approvalStage] = policy.stages;
+  const qaEvidence = {
+    version: 2,
+    mode: "final",
+    projectId: "44444444-4444-4444-8444-444444444444",
+    reviewerAgentId: qaAgentId,
+    phases: {
+      code: { outcome: "pass", checks: [{ kind: "test", evidence: "Focused test passes" }] },
+      browser: { outcome: "not_applicable", reason: "Backend only", evidence: [] },
+      spec: { outcome: "pass", criteria: [{ criterion: "Works", evidence: "Checked" }] },
+    },
+    handoffs: [{ kind: "pull_request", id: "PR-1", url: "https://github.com/example/repo/pull/1", headSha: "a".repeat(40) }],
+  };
+
+  function approvalIssue(stateOverrides: Record<string, unknown>, issuePolicy = policy) {
+    const returned = stateOverrides.status === "changes_requested";
+    const stage = issuePolicy.stages.at(-1)!;
+    return {
+      status: returned ? "in_progress" : "in_review",
+      assigneeAgentId: returned ? coderAgentId : null,
+      assigneeUserId: returned ? null : ctoUserId,
+      executionPolicy: issuePolicy,
+      executionState: {
+        status: "pending",
+        currentStageId: stage.id,
+        currentStageIndex: issuePolicy.stages.length - 1,
+        currentStageType: "approval",
+        currentParticipant: { type: "user", userId: ctoUserId },
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+        completedStageIds: issuePolicy.stages.slice(0, -1).map((candidate) => candidate.id),
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+        qaVerdict: "pass",
+        qaEvidence,
+        ...stateOverrides,
+      },
+    };
+  }
+
+  it.each([
+    ["pass", "current", "approval"],
+    ["pass", "stale", "review"],
+    ["pass", "unverified", "review"],
+    ["pass", undefined, "review"],
+    [null, "unverified", "review"],
+    // A policy without QA verdicts returns to the approver, as it always did.
+    [null, undefined, "approval"],
+  ] as const)("resubmission with verdict %s and evidence %s goes to %s", (qaVerdict, qaEvidenceStatus, expected) => {
+    const result = applyIssueExecutionPolicyTransition({
+      issue: approvalIssue({ status: "changes_requested", qaVerdict, qaEvidence: qaVerdict ? qaEvidence : null }),
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+      qaEvidenceStatus,
+    });
+
+    const toReview = expected === "review";
+    const keepsPass = qaEvidenceStatus === "current";
+    expect(result.patch.status).toBe("in_review");
+    expect(result.patch).toMatchObject(toReview ? { assigneeAgentId: qaAgentId } : { assigneeUserId: ctoUserId });
+    expect(result.patch.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: toReview ? reviewStage.id : approvalStage.id,
+      completedStageIds: toReview ? [] : [reviewStage.id],
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+      qaVerdict: keepsPass ? "pass" : null,
+      qaEvidence: keepsPass ? qaEvidence : null,
+    });
+  });
+
+  it("returns to the approver when the policy has no review stage to repeat", () => {
+    const approvalOnly = approvalOnlyPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: approvalIssue({ status: "changes_requested" }, approvalOnly),
+      policy: approvalOnly,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+      qaEvidenceStatus: "stale",
+    });
+    expect(result.patch).toMatchObject({ status: "in_review", assigneeUserId: ctoUserId });
+  });
+
+  it("keeps the PASS when a drifted pending approval is restored", () => {
+    const result = applyIssueExecutionPolicyTransition({
+      issue: { ...approvalIssue({}), status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    expect(result.patch).toMatchObject({ status: "in_review", assigneeUserId: ctoUserId });
+    expect(result.patch.executionState).toMatchObject({ currentStageId: approvalStage.id, qaVerdict: "pass", qaEvidence });
+  });
+
+  const approve = (
+    qaEvidenceStatus?: "current" | "stale" | "unverified" | "not_applicable",
+    overrides: Partial<Parameters<typeof applyIssueExecutionPolicyTransition>[0]> = {},
+  ) => applyIssueExecutionPolicyTransition({
+    issue: approvalIssue({}),
+    policy,
+    requestedStatus: "done",
+    requestedAssigneePatch: {},
+    actor: { userId: ctoUserId },
+    commentBody: "Approved",
+    qaEvidenceStatus,
+    ...overrides,
+  });
+
+  describe.each([
+    ["the approver", {}],
+    ["a board override", { actor: { userId: boardUserId }, allowBoardOverride: true }],
+    ["removing the policy of a drifted approval", { policy: null, issue: { ...approvalIssue({}), status: "blocked" } }],
+    ["removing the policy of returned work", { policy: null, issue: approvalIssue({ status: "changes_requested" }) }],
+    ["leaving the stage without eligible participants", {
+      policy: { ...policy, stages: [reviewStage, { ...approvalStage, participants: [{ id: approvalStage.participants[0]!.id, type: "agent" as const, agentId: coderAgentId, userId: null }] }] },
+    }],
+  ])("closing through %s", (_path, overrides) => {
+    it.each([
+      ["stale", "changes that final QA has not reviewed"],
+      ["unverified", "could not be verified"],
+    ] as const)("rejects %s evidence", (status, message) => {
+      expect(() => approve(status, overrides)).toThrow(message);
+    });
+
+    it.each(["current", "not_applicable", undefined] as const)("is allowed when evidence is %s", (status) => {
+      expect(() => approve(status, overrides)).not.toThrow();
+    });
+
+    it("still allows cancelling without evidence", () => {
+      if (_path === "the approver") return;
+      expect(approve("unverified", { ...overrides, requestedStatus: "cancelled" }).patch.executionState).toBeNull();
+    });
+  });
+
+  it("completes the approval when evidence is current", () => {
+    expect(approve("current").patch.executionState).toMatchObject({ status: "completed" });
+  });
 });

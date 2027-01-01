@@ -8,6 +8,11 @@ y publica una Decisión `iqa.batch_verdict` con `metadata.heads`. El detector in
 cuando cambia un head, amplía la misma tarea con lo nuevo, cierra el lote al desplegar y respeta el
 descarte del propietario. Nunca despliega, mergea ni escribe en Netcup: por SSH solo ejecuta
 `git -C <ruta> rev-parse HEAD`.
+
+Apertura manual de un lote por debajo del umbral, con el head de cada repo del proyecto:
+`iqa.py open --project <P> --expect-head <repo>=<SHA de 40> [--expect-head …]`. Solo omite el mínimo de
+tamaño/edad; aborta (código 1) sin crear nada si ya hay lote, cambió un head o la CI no está probada en verde.
+Una CI ausente o pendiente no vale por mucho que dure, y la heredada solo con el árbol exacto (`proven_ci`).
 """
 import argparse
 import fcntl
@@ -49,6 +54,7 @@ CI_GREEN = ('success', 'neutral', 'skipped')
 CI_RED = ('failure', 'cancelled', 'timed_out', 'startup_failure')
 CI_OK = ('green', 'green_inherited')
 CI_WAITING = ('none', 'pending')
+CI_PROVEN = ('green', 'green_same_tree')
 VERDICTS = ('LISTO', 'PRUEBA', 'ROJO', 'NO_VERIFICADO')
 NOTICE_AMBIENT = {
     'LISTO': 'Lote listo para desplegar',
@@ -253,6 +259,31 @@ def ci_for_head(repo, head, older, cache, fetch=fetch_checks):
     return 'none', []
 
 
+def strict_ci(repo, sha):
+    """CI de un commit consultada ahora, sin caché. Un verde exige al menos un check con éxito, no solo saltados."""
+    checks = latest_per_name(fetch_checks(repo, sha))
+    res = classify_checks(checks)
+    if res == 'green' and not any((c.get('conclusion') or '').lower() == 'success' for c in checks):
+        return 'skipped'
+    return res
+
+
+def proven_ci(repo, mirror, head):
+    """CI que vale para abrir a mano: (resultado, commit del que sale). Sin checks propios, el head solo hereda de
+    un padre con su mismo árbol que ya contenga la base: ahí el merge que prueba la CI de `pull_request` es ese árbol."""
+    res = strict_ci(repo, head)
+    if res != 'none':
+        return res, head
+    tree, *parents = git(mirror, 'show', '-s', '--format=%T %P', head).split()
+    for src in reversed(parents):
+        if git(mirror, 'show', '-s', '--format=%T', src).strip() != tree or not is_ancestor(mirror, parents[0], src):
+            continue
+        res = strict_ci(repo, src)
+        if res != 'none':
+            return 'green_same_tree' if res == 'green' else res, src
+    return 'none', None
+
+
 def ci_fallback_shas(items, head):
     """Commits de los que hereda CI un head sin checks, del más nuevo al más viejo: cada commit de primer padre
     sin desplegar y, tras cada merge de PR, el head del PR (2.º padre), donde corre la CI de `pull_request`."""
@@ -406,20 +437,27 @@ def settled(obs, now, cfg):
     return obs['lastItemTs'] is not None and now - obs['lastItemTs'] >= cfg['settleMin'] * 60
 
 
-def decide_batch(batch, obs, now, cfg):
+def decide_batch(batch, obs, now, cfg, manual=False):
     """Acción del detector para un proyecto: (action, reason).
     action ∈ none | open | deployed | discarded | invalidate | owner_followup | extend | rewake | reported.
-    `obs`: heads/ci/ciStuck/nItems/firstItemTs/lastItemTs/deployed de la observación y `issue` de `read_issue`."""
+    `obs`: heads/ci/ciStuck/nItems/firstItemTs/lastItemTs/deployed de la observación y `issue` de `read_issue`.
+    `manual`: apertura pedida por el propietario; omite el mínimo de tamaño/edad y exige `obs['provenCi']` en verde
+    en todos los repos, sin la excepción de `ciStuck`."""
     if not batch:
         if not obs['heads']:
             return 'none', 'no_items'
-        if any(obs['ci'].get(r) == 'red' for r in obs['heads']):
+        ci = obs['provenCi'] if manual else obs['ci']
+        if any(ci.get(r) == 'red' for r in obs['heads']):
             return 'none', 'ci_red'
         big = obs['nItems'] >= cfg['minItems'] or now - obs['firstItemTs'] >= cfg['maxAgeHours'] * 3600
-        if not big:
+        if not big and not manual:
             return 'none', 'below_threshold'
         if not settled(obs, now, cfg):
             return 'none', 'settling'
+        if manual:
+            if any(ci.get(r) not in CI_PROVEN for r in obs['heads']):
+                return 'none', 'ci_not_proven'
+            return 'open', 'manual'
         if not ci_ready(obs):
             return 'none', 'ci_wait'
         return 'open', 'threshold'
@@ -826,6 +864,17 @@ def apply_post_deploy(cfg, entry, iss, action, reason, now):
     return False
 
 
+def batch_status(batch, obs, action, reason, acted):
+    """Entrada de un proyecto en `status.json`."""
+    b = batch or {}
+    return {
+        'identifier': b.get('identifier'), 'issueId': b.get('issueId'), 'phase': b.get('phase'), 'heads': batch_heads(b),
+        'items': sum(len(v['items']) for v in b.get('repos', {}).values()),
+        'pending': {'heads': obs['heads'], 'items': obs['nItems'], 'ci': obs['ci']}, 'prod': obs['prod'],
+        'plannedAction': action, 'reason': reason, 'acted': acted,
+    }
+
+
 def run_pass(cfg, now=None, apply=True):
     now = now or time.time()
     start = time.monotonic()
@@ -876,13 +925,7 @@ def run_pass(cfg, now=None, apply=True):
         n = notice_for(name, batch, obs)
         if n:
             notices.append(n)
-        batches_status[name] = {
-            'identifier': (batch or {}).get('identifier'), 'issueId': (batch or {}).get('issueId'),
-            'phase': (batch or {}).get('phase'), 'heads': batch_heads(batch) if batch else {},
-            'items': sum(len(v['items']) for v in (batch or {}).get('repos', {}).values()),
-            'pending': {'heads': obs['heads'], 'items': obs['nItems'], 'ci': obs['ci']}, 'prod': obs['prod'],
-            'plannedAction': action, 'reason': reason, 'acted': acted,
-        }
+        batches_status[name] = batch_status(batch, obs, action, reason, acted)
     for ident, entry in list(state['postDeploy'].items()):
         try:
             iss = read_issue(cfg, entry, POST_RULE_KEY)
@@ -919,6 +962,65 @@ def run_pass(cfg, now=None, apply=True):
         save(state)
         atomic_write(sp('status.json'), status)
     return status
+
+
+# ---------------------------------------------------------------- apertura manual
+def expected_heads(pcfg, values):
+    """`<repo>=<SHA>` → {repo: sha}. Exige exactamente los repos configurados del proyecto, una vez cada uno."""
+    out = {}
+    for v in values:
+        repo, _, sha = v.partition('=')
+        if not SHA_RE.fullmatch(sha):
+            raise ValueError(f'--expect-head {v!r}: se espera <repo>=<SHA de 40 hex>')
+        if repo in out:
+            raise ValueError(f'--expect-head repetido: {repo}')
+        out[repo] = sha
+    repos = {r['repo'] for r in pcfg['repos']}
+    if set(out) != repos:
+        raise ValueError(f"--expect-head exige exactamente estos repos: {', '.join(sorted(repos))}")
+    return out
+
+
+def run_open(cfg, name, expected):
+    """Abre el lote de un proyecto (con el lock tomado). Un aborto previo a la creación no escribe nada; si falla la
+    creación, el lote queda en `creating` y la siguiente pasada lo retoma por su token, sin duplicar la tarea."""
+    def aborted(reason, **extra):
+        return {'opened': False, 'project': name, 'reason': reason, **extra}
+
+    now = time.time()
+    state = load_state()
+    batch = state['batches'].get(name)
+    if batch:
+        return aborted('batch_exists', phase=batch.get('phase'), identifier=batch.get('identifier'))
+    pcfg = cfg['projects'][name]
+    try:
+        project_obs, obs = observe_project(cfg, name, pcfg, state, None, now)
+        actual = {r: o['head'] for r, o in project_obs.items()}
+        if actual != expected:
+            return aborted('head_changed', expected=expected, actual=actual)
+        proof = {r['repo']: proven_ci(r['repo'], r['mirror'], obs['heads'][r['repo']])
+                 for r in pcfg['repos'] if r['repo'] in obs['heads']}
+    except ObsError as e:
+        return aborted(f'observation_{e.kind}', detail=str(e)[:300])
+    obs['provenCi'] = {r: res for r, (res, _) in proof.items()}
+    action, reason = decide_batch(None, obs, now, cfg, manual=True)
+    if action != 'open':
+        return aborted(reason, ci=proof)
+    try:
+        batch = apply_action(cfg, name, None, action, reason, obs, project_obs, now, state)
+    except RuntimeError as e:
+        return aborted('create_failed', phase='creating', detail=str(e)[:300])
+    save(state)
+    try:
+        with open(sp('status.json')) as f:
+            status = json.load(f)
+    except FileNotFoundError:  # aún no hubo ninguna pasada: la primera lo escribe completo
+        status = None
+    if status is not None:
+        status.setdefault('batches', {})[name] = batch_status(batch, obs, action, reason, True)
+        atomic_write(sp('status.json'), status)
+    return {'opened': True, 'project': name, 'reason': reason, 'identifier': batch['identifier'],
+            'issueId': batch['issueId'], 'heads': batch_heads(batch), 'items': obs['nItems'], 'ci': proof}
 
 
 # ---------------------------------------------------------------- CLI
@@ -971,6 +1073,23 @@ def cmd_probe(args):
     return 0
 
 
+def cmd_open(args):
+    cfg = load_config()
+    if args.project not in cfg['projects']:
+        raise SystemExit(f'proyecto desconocido: {args.project!r}')
+    try:
+        expected = expected_heads(cfg['projects'][args.project], args.expect_head)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if cfg['enabled']:
+        with locked():
+            res = run_open(cfg, args.project, expected)
+    else:
+        res = {'opened': False, 'project': args.project, 'reason': 'disabled'}
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res['opened'] else 1
+
+
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -979,6 +1098,10 @@ def build_parser():
         s = sub.add_parser(name)
         s.add_argument('--project', required=True)
         s.set_defaults(fn=fn)
+    s = sub.add_parser('open', allow_abbrev=False)
+    s.add_argument('--project', required=True)
+    s.add_argument('--expect-head', action='append', required=True, metavar='REPO=SHA')
+    s.set_defaults(fn=cmd_open)
     return p
 
 

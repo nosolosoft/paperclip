@@ -443,11 +443,13 @@ import {
   redactIssueMonitorExternalRef,
   resolveQaFailureReturnEngineer,
   setIssueExecutionPolicyMonitorScheduledBy,
+  type QaEvidenceStatus,
 } from "../services/issue-execution-policy.js";
 import {
   createQaMergeGatePullRequestResolver,
   publishQaCommitStatus,
   pullRequestReferenceFromUrl,
+  qaMergeGateService,
 } from "../services/qa-merge-gate.js";
 import type { GitHubPullRequestReference } from "../services/github-pull-request-merge.js";
 import type { PullRequestMergeDetailsResolver } from "../services/github-pull-request-merge.js";
@@ -3942,10 +3944,36 @@ export function issueRoutes(
       actor: { agentId?: string | null; userId?: string | null };
     }) => Promise<unknown>;
     resolvePullRequestDetails?: PullRequestMergeDetailsResolver;
+    resolveCommitTrees?: NonNullable<Parameters<typeof qaMergeGateService>[1]>["resolveCommitTrees"];
+    resolveAncestry?: NonNullable<Parameters<typeof qaMergeGateService>[1]>["resolveAncestry"];
   } = {},
 ) {
   const resolveQaMergeGatePullRequest =
     opts.resolvePullRequestDetails ?? createQaMergeGatePullRequestResolver(db);
+  /**
+   * Asks the merge gate only when a human would close work that QA has to cover, or when work
+   * returned from an approval stage is resubmitted. The participant of a review stage is the one who
+   * records the verdict, and no other agent can close it, so neither needs a PASS beforehand.
+   */
+  const approvalEvidenceStatus = async (
+    issue: { id: string; projectId?: string | null; executionState?: unknown },
+    requestedStatus: string | undefined,
+    actorUserId: string | null,
+  ): Promise<QaEvidenceStatus | null> => {
+    if (!issue.projectId) return null;
+    const state = parseIssueExecutionState(issue.executionState);
+    const closes = state?.status === "pending" && requestedStatus === "done"
+      && (state.currentStageType === "approval"
+        || (actorUserId !== null && state.currentParticipant?.userId !== actorUserId));
+    const resubmits = state?.status === "changes_requested" && state.currentStageType === "approval"
+      && (requestedStatus === "in_review" || requestedStatus === "done");
+    if (!closes && !resubmits) return null;
+    return qaMergeGateService(db, {
+      resolvePullRequestDetails: resolveQaMergeGatePullRequest,
+      resolveCommitTrees: opts.resolveCommitTrees,
+      resolveAncestry: opts.resolveAncestry,
+    }).evidenceStatus(issue.id);
+  };
   subscribeIssueListInvalidation();
   const router = Router();
   const svc = issueService(db);
@@ -5424,6 +5452,10 @@ async function applyDefaultQaDispositionRouting(input: {
     const nextStatus = typeof input.updateFields.status === "string"
       ? input.updateFields.status
       : input.existing.status;
+
+  // A FAIL that exhausted the review rounds belongs to the human the policy escalated to.
+  const routedState = parseIssueExecutionState(input.updateFields.executionState);
+  if (input.qaVerdict === "fail" && routedState?.status === "pending" && routedState.currentParticipant?.type === "user") return;
 
   if (
     input.qaVerdict === "fail" ||
@@ -11557,6 +11589,10 @@ async function applyDefaultQaDispositionRouting(input: {
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
       const postCommitActivityPublications: ActivityPublication[] = [];
       const postCommitIssueActions: IssuePostCommitAction[] = [];
+      // Resolved before the transaction: it may ask GitHub.
+      const qaEvidenceStatus = await approvalEvidenceStatus(
+        existing, sourceIssueStatus, actor.actorType === "user" ? actor.actorId : null,
+      );
       const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
           .select()
@@ -12004,6 +12040,7 @@ async function applyDefaultQaDispositionRouting(input: {
               },
               allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: resolutionNote ?? null,
+              qaEvidenceStatus,
             });
             Object.assign(updateFields, transition.patch);
             if (transition.decision) {
@@ -16869,19 +16906,20 @@ async function applyDefaultQaDispositionRouting(input: {
         req.body.executionPolicy !== undefined && monitorChanged,
       );
 
+      const requestedStageStatus = qaVerdict === "fail"
+        ? "in_progress"
+        : qaEvidenceForDecision && qaVerdict === "pass"
+          ? "done"
+          : typeof updateFields.status === "string"
+            ? updateFields.status
+            : undefined;
       const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
         ? { patch: {} }
         : applyIssueExecutionPolicyTransition({
         issue: existing,
         policy: nextExecutionPolicy,
         previousPolicy: previousExecutionPolicy,
-        requestedStatus: qaVerdict === "fail"
-          ? "in_progress"
-          : qaEvidenceForDecision && qaVerdict === "pass"
-            ? "done"
-            : typeof updateFields.status === "string"
-              ? updateFields.status
-              : undefined,
+        requestedStatus: requestedStageStatus,
         requestedAssigneePatch: {
           assigneeAgentId: normalizedAssigneeAgentId,
           assigneeUserId:
@@ -16897,6 +16935,9 @@ async function applyDefaultQaDispositionRouting(input: {
         commentBody,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
+        qaEvidenceStatus: await approvalEvidenceStatus(
+          existing, requestedStageStatus, actor.actorType === "user" ? actor.actorId : null,
+        ),
       });
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {

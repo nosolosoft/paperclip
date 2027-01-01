@@ -42,6 +42,14 @@ type RequestedAssigneePatch = {
   assigneeUserId?: string | null;
 };
 
+/**
+ * Whether the QA PASS held by an approval stage still covers what is delivered. Computed by the
+ * QA merge gate, which owns commit identity. "unverified" means there is no PASS or it could not be
+ * proven either way; "not_applicable" means no PASS is due: nothing was delivered as a pull
+ * request, or a human approved the escalated review in place of QA.
+ */
+export type QaEvidenceStatus = "current" | "stale" | "unverified" | "not_applicable";
+
 type TransitionInput = {
   issue: IssueLike;
   policy: IssueExecutionPolicy | null;
@@ -53,6 +61,7 @@ type TransitionInput = {
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  qaEvidenceStatus?: QaEvidenceStatus | null;
 };
 
 type TransitionResult = {
@@ -826,6 +835,10 @@ function buildPendingState(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
 }): IssueExecutionState {
+  // Re-pending the approval that holds the QA PASS keeps it: without it the merge gate can neither
+  // close the task nor notice that the evidence went stale.
+  const heldApproval = input.stage.type === "approval" && input.previous?.currentStageId === input.stage.id
+    ? input.previous : null;
   return {
     status: PENDING_STATUS,
     currentStageId: input.stage.id,
@@ -837,8 +850,8 @@ function buildPendingState(input: {
     completedStageIds: input.previous?.completedStageIds ?? [],
     lastDecisionId: input.previous?.lastDecisionId ?? null,
     lastDecisionOutcome: input.previous?.lastDecisionOutcome ?? null,
-    qaVerdict: null,
-    qaEvidence: null,
+    qaVerdict: heldApproval?.qaVerdict ?? null,
+    qaEvidence: heldApproval?.qaEvidence ?? null,
     monitor: input.previous?.monitor ?? null,
     changesRequestedCount: input.changesRequestedCount ?? input.previous?.changesRequestedCount ?? 0,
   };
@@ -908,6 +921,40 @@ function canAutoSkipPendingStage(input: {
     input.stage.participants.every((participant) => principalsEqual(participant, input.returnAssignee));
 }
 
+/**
+ * Work returned from an approval stage goes back through the preceding review unless its QA PASS
+ * still covers it. Without a status from the merge gate, a recorded PASS is not taken on trust;
+ * policies that never recorded one keep returning straight to the approver.
+ */
+function reviewStageToRepeat(
+  input: TransitionInput,
+  policy: IssueExecutionPolicy,
+  state: IssueExecutionState | null,
+  currentStage: IssueExecutionStage | null,
+): IssueExecutionStage | null {
+  if (state?.status !== CHANGES_REQUESTED_STATUS || currentStage?.type !== "approval") return null;
+  const covered = input.qaEvidenceStatus ? input.qaEvidenceStatus === "current" : state.qaVerdict !== "pass";
+  if (covered) return null;
+  return policy.stages.slice(0, policy.stages.indexOf(currentStage)).reverse()
+    .find((stage) => stage.type === "review") ?? null;
+}
+
+/** Closing code under final QA needs a PASS that covers it, whichever human path closes it. */
+function assertQaEvidenceAllowsClosing(status: TransitionInput["qaEvidenceStatus"]) {
+  if (status === "stale") {
+    throw unprocessable(
+      "The pull request has changes that final QA has not reviewed. Request changes to send it back to QA, or wait for the merge gate to do it.",
+      { code: "qa_evidence_stale" },
+    );
+  }
+  if (status === "unverified") {
+    throw unprocessable(
+      "A final QA PASS for the delivered pull request could not be verified. Retry if GitHub was unavailable, or send the work back to QA.",
+      { code: "qa_evidence_unverified" },
+    );
+  }
+}
+
 function applyIssueExecutionStageTransition(input: TransitionInput): TransitionResult {
   const patch: Record<string, unknown> = {};
   const existingState = parseIssueExecutionState(input.issue.executionState);
@@ -929,6 +976,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       if (input.issue.status === "in_review" && existingState.returnAssignee) {
         patch.status = "in_progress";
         Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
+      } else if (requestedStatus === "done") {
+        assertQaEvidenceAllowsClosing(input.qaEvidenceStatus);
       }
     }
     return { patch };
@@ -990,7 +1039,17 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     const escalatedHold =
       currentParticipant.type === "user" &&
       !stageHasParticipant(activeStage, currentParticipant) &&
-      (existingState?.changesRequestedCount ?? 0) >= resolveMaxReviewRounds(input.policy);
+      (existingState?.changesRequestedCount ?? 0) >= resolveMaxReviewRounds(input.policy) &&
+      // The implementer already has the task back (rows stored before the third
+      // FAIL kept its escalation): a new delivery is reviewed, not handed to
+      // the human unreviewed. The round counter survives, so a FAIL escalates again.
+      !(
+        input.issue.status !== "in_review" &&
+        requestedStatus === "in_review" &&
+        actor !== null &&
+        principalsEqual(actor, existingState?.returnAssignee ?? null) &&
+        principalsEqual(actor, currentAssignee)
+      );
     if (escalatedHold && !principalsEqual(currentParticipant, actor)) {
       // An empty patch would not override the caller's own requested fields,
       // so a status or assignee change from a non-escalated actor must be
@@ -1026,6 +1085,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         exclude: existingState?.returnAssignee ?? null,
       });
       if (!participant) {
+        if (requestedStatus === "done") assertQaEvidenceAllowsClosing(input.qaEvidenceStatus);
         clearExecutionStatePatch({
           patch,
           issueStatus: input.issue.status,
@@ -1055,6 +1115,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         if (!input.commentBody?.trim()) {
           throw unprocessable(`Approving a review or approval stage requires a comment. ${STAGE_DECISION_COMMENT_HINT}`);
         }
+        if (activeStage.type === "approval") assertQaEvidenceAllowsClosing(input.qaEvidenceStatus);
         const approvedState = buildCompletedState(existingState, activeStage);
         // Only stages after the stage being approved are advance candidates.
         // Scanning the whole policy could wrap back to the first stage when
@@ -1178,6 +1239,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
 
     if (input.allowBoardOverride && attemptedStageAdvance) {
       if (requestedStatus !== undefined && requestedStatus !== "in_review") {
+        if (requestedStatus === "done") assertQaEvidenceAllowsClosing(input.qaEvidenceStatus);
         patch.executionState = null;
         return { patch };
       }
@@ -1244,14 +1306,23 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
-  let pendingStage =
-    existingState?.status === CHANGES_REQUESTED_STATUS && currentStage
+  const repeatedReview = reviewStageToRepeat(input, input.policy, existingState, currentStage);
+  let pendingStage = repeatedReview
+    ?? (existingState?.status === CHANGES_REQUESTED_STATUS && currentStage
       ? currentStage
-      : nextPendingStage(input.policy, existingState);
+      : nextPendingStage(input.policy, existingState));
   if (!pendingStage) return { patch };
 
   const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
-  const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
+  const stages = input.policy.stages;
+  const previousState = repeatedReview && existingState
+    ? {
+        ...existingState,
+        completedStageIds: existingState.completedStageIds.filter((id) =>
+          stages.findIndex((stage) => stage.id === id) < stages.indexOf(repeatedReview)),
+      }
+    : existingState;
+  const skippedStageIds = [...(previousState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     preferred:
       existingState?.status === CHANGES_REQUESTED_STATUS
@@ -1264,14 +1335,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     pendingStage = nextPendingStage(
       input.policy,
       buildStateWithCompletedStages({
-        previous: existingState,
+        previous: previousState,
         completedStageIds: skippedStageIds,
         returnAssignee,
       }),
     );
     if (!pendingStage) {
       patch.executionState = buildSkippedStageCompletedState({
-        previous: existingState,
+        previous: previousState,
         completedStageIds: skippedStageIds,
         returnAssignee,
       });
@@ -1292,10 +1363,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   buildPendingStagePatch({
     patch,
     previous:
-      skippedStageIds.length === (existingState?.completedStageIds ?? []).length
-        ? existingState
+      skippedStageIds.length === (previousState?.completedStageIds ?? []).length
+        ? previousState
         : buildStateWithCompletedStages({
-            previous: existingState,
+            previous: previousState,
             completedStageIds: skippedStageIds,
             returnAssignee,
           }),

@@ -7,7 +7,9 @@ import { resolveDecisionSigningSecret } from "../services/decision-signing.js";
 
 export function agentConfigurationRevision(agent: AgentConfigurationSource & { permissions: Record<string, unknown> }) {
   return createHmac("sha256", resolveDecisionSigningSecret()).update("agent-configuration-v1:").update(canonicalAgentConfiguration({
-    id: agent.id, ...agentConfigurationSpec(agent), permissions: normalizeAgentPermissions(agent.permissions),
+    id: agent.id, ...agentConfigurationSpec(agent),
+    // Stored rows and presented agents must hash alike, and the CEO hiring default depends on the role.
+    permissions: normalizeAgentPermissions(agent.permissions, { role: agent.role }),
   })).digest("hex");
 }
 

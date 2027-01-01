@@ -1,9 +1,11 @@
-import { useState, type FormEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMemo, useState, type FormEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { Project } from "@paperclipai/shared";
 import { Archive, MoreHorizontal, Pencil, RefreshCw } from "lucide-react";
 import { agentsApi } from "@/api/agents";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
 import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { useAccountIdentity } from "@/api/companies-query";
@@ -38,6 +40,57 @@ import { taskStatusIconProps } from "@/lib/task-status-presentation";
 const RECENT_TASK_MENU_ITEM_CLASS =
   "h-(--profile-popover-row-height) gap-(--profile-popover-row-gap) rounded-lg px-2.5 py-0 text-(length:--text-compact) font-medium leading-(--profile-popover-label-line-height) focus:bg-accent/50 focus:text-foreground";
 const RESTART_WAKE_RETRY_STORAGE_SUFFIX = ":restart-wake-retry";
+/** The task list accepts at most this many `ids` per request. */
+const TASK_PROJECT_IDS_PER_REQUEST = 100;
+
+/** Project of each listed task. Recents summaries carry no project, so it comes from the task index. */
+function useRecentTaskProjects(companyId: string, userId: string | null, entries: readonly RecentTaskEntry[]) {
+  const ids = useMemo(() => entries.map((entry) => entry.id).sort(), [entries]);
+  const { data: tasks } = useQuery({
+    // Under the summary batch key, live events refetch it only when a listed task changes.
+    queryKey: [...queryKeys.issues.summaryBatch(companyId, userId, ids), "projects"],
+    queryFn: async ({ signal }) => {
+      const chunks: string[][] = [];
+      for (let offset = 0; offset < ids.length; offset += TASK_PROJECT_IDS_PER_REQUEST) {
+        chunks.push(ids.slice(offset, offset + TASK_PROJECT_IDS_PER_REQUEST));
+      }
+      const pages = await Promise.all(chunks.map((chunk) => issuesApi.listCompact(companyId, {
+        ids: chunk, projection: "index", includeRoutineExecutions: true, limit: TASK_PROJECT_IDS_PER_REQUEST,
+      }, { signal })));
+      return pages.flat();
+    },
+    enabled: ids.length > 0,
+    staleTime: 30_000,
+    // The list is remounted per account and company, so previous rows are always this viewer's.
+    placeholderData: (previous) => previous,
+  });
+  const { data: projects } = useQuery({
+    ...companyProjectsQuery(companyId, { includeArchived: true }),
+    enabled: ids.length > 0,
+  });
+  return useMemo(() => {
+    const projectById = new Map((projects ?? []).map((project) => [project.id, project]));
+    const byTaskId = new Map<string, Project>();
+    for (const task of tasks ?? []) {
+      const project = task.projectId ? projectById.get(task.projectId) : undefined;
+      if (project) byTaskId.set(task.id, project);
+    }
+    return byTaskId;
+  }, [projects, tasks]);
+}
+
+function TaskProjectLabel({ project }: { project: Project }) {
+  return (
+    <span className="flex min-w-0 items-center gap-1.5 text-(length:--text-micro) font-normal text-muted-foreground" title={project.name}>
+      <span
+        aria-hidden="true"
+        className="h-1.5 w-1.5 shrink-0 rounded-full"
+        style={{ backgroundColor: project.color ?? "var(--muted-foreground)" }}
+      />
+      <span className="truncate">{project.name}</span>
+    </span>
+  );
+}
 
 function restartWakeRetryStorageKey(companyId: string, userId: string | null) {
   // Action retry state must survive changes to the recent-task snapshot format.
@@ -102,6 +155,7 @@ function RecentTasksList({
   liveIssueIds: ReadonlySet<string>;
 }) {
   const { entries } = useRecentTasks({ companyId, userId });
+  const projectByTaskId = useRecentTaskProjects(companyId, userId, entries);
   const { pathname } = useLocation();
   const queryClient = useQueryClient();
   const toastActions = useOptionalToastActions();
@@ -244,11 +298,14 @@ function RecentTasksList({
     }
   };
 
-  const renderTaskRow = (entry: RecentTaskEntry) => (
+  const renderTaskRow = (entry: RecentTaskEntry) => {
+  const project = projectByTaskId.get(entry.id);
+  return (
   <div key={entry.id} className="sidebar-action-row group/recent-task relative">
     <RecentTaskNavItem
       task={entry}
       label={entry.title}
+      description={project ? <TaskProjectLabel project={project} /> : undefined}
       iconNode={entry.displayStatus === "monitoring" && !liveIssueIds.has(entry.id) ? <StatusIcon {...taskStatusIconProps(entry)} /> : undefined}
       trailing={entry.status === "in_review" && entry.externalConversationState === "waiting"
         ? <span className="text-xs text-muted-foreground">Idle</span> : undefined}
@@ -299,6 +356,7 @@ function RecentTasksList({
     </DropdownMenu>
   </div>
   );
+  };
 
   return (
     <>

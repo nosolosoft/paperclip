@@ -33,6 +33,8 @@ interface SidebarNavItemProps {
    * computed externally (agent rows match `/agents/:ref` across tab suffixes).
    */
   active?: boolean;
+  /** Second line under the label, such as a task's project. */
+  description?: ReactNode;
   /** Rendered after the label, before the right-aligned status cluster. */
   trailing?: ReactNode;
   /** Rendered inside the right-aligned status cluster, before the live dot. */
@@ -57,6 +59,7 @@ export function SidebarNavItem({
   alert = false,
   liveCount,
   active,
+  description,
   trailing,
   liveAccessory,
   linkHandlers,
@@ -99,7 +102,14 @@ export function SidebarNavItem({
           )}
         </span>
       ) : null}
-      <TruncatedText className={cn("min-w-0 flex-1 truncate", labelClassName)}>{label}</TruncatedText>
+      {description ? (
+        <span className="flex min-w-0 flex-1 flex-col">
+          <TruncatedText className={cn("truncate", labelClassName)}>{label}</TruncatedText>
+          {description}
+        </span>
+      ) : (
+        <TruncatedText className={cn("min-w-0 flex-1 truncate", labelClassName)}>{label}</TruncatedText>
+      )}
       {trailing}
       {textBadge && (
         <Badge variant="ghost"

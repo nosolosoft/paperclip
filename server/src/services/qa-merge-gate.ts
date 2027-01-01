@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, notInArray, sql } from "drizzle-orm";
 import {
   activityLog,
   heartbeatRuns,
@@ -31,6 +31,7 @@ import {
   buildMergeGateReturnToReviewPatch,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
+  type QaEvidenceStatus,
 } from "./issue-execution-policy.js";
 import type { WakeupOptions } from "./heartbeat.js";
 import { resolveCompanyGitHubToken } from "./github-external-object-provider.js";
@@ -568,9 +569,12 @@ function sameReference(a: GitHubPullRequestReference, b: GitHubPullRequestRefere
 }
 
 /** One candidate per reviewed PR on an issue parked after final QA PASS. */
-function qaMergeGateCandidatesFromRow(row: typeof issues.$inferSelect): QaMergeGateCandidate[] {
+function qaMergeGateCandidatesFromRow(
+  row: typeof issues.$inferSelect,
+  statuses: ReadonlyArray<IssueExecutionState["status"]> = ["pending"],
+): QaMergeGateCandidate[] {
   const state = parseIssueExecutionState(row.executionState);
-  if (!state || state.status !== "pending" || state.currentStageType !== "approval" || !state.currentStageId || state.qaVerdict !== "pass") return [];
+  if (!state || !statuses.includes(state.status) || state.currentStageType !== "approval" || !state.currentStageId || state.qaVerdict !== "pass") return [];
   const policy = normalizeIssueExecutionPolicy(row.executionPolicy);
   if (!policy) return [];
   const candidates: QaMergeGateCandidate[] = [];
@@ -602,7 +606,10 @@ export function qaMergeGateService(
     onIntegrationRunQueued?: () => void;
     fetch?: typeof fetch;
   } = {},
-): { sweep(scope?: QaMergeGateSweepScope): Promise<QaMergeGateSweepResult> } {
+): {
+  sweep(scope?: QaMergeGateSweepScope): Promise<QaMergeGateSweepResult>;
+  evidenceStatus(issueId: string): Promise<QaEvidenceStatus | null>;
+} {
   const resolvePullRequestDetails =
     opts.resolvePullRequestDetails ?? createQaMergeGatePullRequestResolver(db);
   const resolveCommitTrees = opts.resolveCommitTrees ?? ((companyId, reference, passSha, headSha) =>
@@ -648,7 +655,7 @@ export function qaMergeGateService(
   type IntegrationEvaluation = { kind: "not_eligible" } | { kind: "waiting"; queued: boolean }
     | { kind: "passed" | "failed"; run: QaIntegrationRun };
   const evaluateIntegration = async (candidate: QaMergeGateCandidate, details: PullRequestMergeDetails,
-    config: ProjectQaIntegrationRepositoryConfig, parents: string[] | undefined): Promise<IntegrationEvaluation> => {
+    config: ProjectQaIntegrationRepositoryConfig, parents: string[] | undefined, readOnly: boolean): Promise<IntegrationEvaluation> => {
     const { issue, reference, passSha } = candidate;
     const headSha = details.headSha!.toLowerCase();
     if (!details.baseRef || parents?.length !== 2 || !parents.includes(passSha)) return { kind: "not_eligible" };
@@ -677,6 +684,7 @@ export function qaMergeGateService(
       headRun = await findLatestRun(db, { ...identity, targetSha, baseSha });
     }
     if (!headRun) {
+      if (readOnly) return { kind: "waiting", queued: false };
       const inserted = await db.transaction(async (tx) => {
         const locked = await issuesSvc.getByIdForUpdate(issue.id, tx);
         if (!locked || locked.status !== "in_review" || !unchanged(locked, issue) || await hasLiveRun(tx, locked)) return null;
@@ -699,6 +707,7 @@ export function qaMergeGateService(
     if (headRun.status === "queued" || headRun.status === "running") return { kind: "waiting", queued: false };
     if (headRun.status === "error" && headRun.attempts < 3 && headRun.finishedAt
       && Date.now() - headRun.finishedAt.getTime() > 30 * 60_000) {
+      if (readOnly) return { kind: "waiting", queued: false };
       const runId = headRun.id;
       const requeued = await db.transaction(async (tx) => {
         const locked = await issuesSvc.getByIdForUpdate(issue.id, tx);
@@ -744,6 +753,46 @@ export function qaMergeGateService(
     }
     return null;
   };
+
+  /** What a QA PASS is worth on the PR's observed head. `readOnly` never queues integration checks. */
+  const evaluateTarget = async (qaPolicy: unknown, candidate: QaMergeGateCandidate, details: PullRequestMergeDetails,
+    observedHeadSha: string, { readOnly = false }: { readOnly?: boolean } = {}) => {
+    const headSha = observedHeadSha.toLowerCase();
+    const { issue, reference, pullRequestUrl } = candidate;
+    const pullRequestLabel = `${reference.owner}/${reference.repo}#${reference.number}`;
+    let commitTrees: { passTreeSha: string; headTreeSha: string; headParentShas?: string[] } | null = null;
+    let reusedTreeProof = false;
+    if (headSha !== candidate.passSha && (details.state === "open" || details.state === "merged")) {
+      commitTrees = await findTrustedTreeProof(db, issue.companyId, issue.id, pullRequestUrl, candidate.passSha, headSha);
+      reusedTreeProof = commitTrees !== null;
+      if (!commitTrees) {
+        try {
+          commitTrees = await resolveCommitTrees(issue.companyId, reference, candidate.passSha, headSha);
+        } catch {
+          // First unavailable proof follows the existing fail-closed mismatch path.
+        }
+      }
+    }
+    const contentEquivalent = commitTrees !== null && commitTrees.passTreeSha === commitTrees.headTreeSha;
+    const config = integrationConfig(qaPolicy, reference);
+    const integration = headSha !== candidate.passSha && !contentEquivalent && config
+      ? await evaluateIntegration(candidate, details, config, commitTrees?.headParentShas, readOnly)
+      : { kind: "not_eligible" as const };
+    const integrationPassed = integration.kind === "passed" ? integration.run : null;
+    const failedCheck = integration.kind === "failed"
+      ? integration.run.results?.checks?.find((check) => check.timedOut || check.exitCode !== 0) : undefined;
+    const integrationBody = integrationPassed
+      ? `Merged ${pullRequestLabel} at ${headSha}: clean integration of QA PASS ${candidate.passSha} with ${details.baseRef}; integration checks passed on merged tree ${integrationPassed.targetTreeSha}.`
+      : "";
+    const treeProof = commitTrees ? {
+      passTreeSha: commitTrees.passTreeSha,
+      headTreeSha: commitTrees.headTreeSha,
+      contentEquivalent,
+    } : headSha !== candidate.passSha ? { treeProofUnavailable: true } : {};
+
+    return { candidate, details, headSha, reference, pullRequestLabel, pullRequestUrl, commitTrees, reusedTreeProof, contentEquivalent, integration, integrationPassed, failedCheck, integrationBody, treeProof };
+  };
+  type TargetEvaluation = Awaited<ReturnType<typeof evaluateTarget>>;
   const lockedHasCandidate = (locked: typeof issues.$inferSelect, candidate: QaMergeGateCandidate) =>
     qaMergeGateCandidatesFromRow(locked).some((c) => c.pullRequestUrl === candidate.pullRequestUrl && c.passSha === candidate.passSha && c.stageId === candidate.stageId);
 
@@ -1338,45 +1387,6 @@ export function qaMergeGateService(
           continue;
         }
         if (!targets.some((t) => matchesScope(t.reference))) continue;
-        const evaluateTarget = async (candidate: QaMergeGateCandidate, details: PullRequestMergeDetails, observedHeadSha: string) => {
-        const headSha = observedHeadSha.toLowerCase();
-        const { reference } = candidate;
-        const pullRequestLabel = `${reference.owner}/${reference.repo}#${reference.number}`;
-        const pullRequestUrl = candidate.pullRequestUrl;
-        let commitTrees: { passTreeSha: string; headTreeSha: string; headParentShas?: string[] } | null = null;
-        let reusedTreeProof = false;
-        if (headSha !== candidate.passSha && (details.state === "open" || details.state === "merged")) {
-          commitTrees = await findTrustedTreeProof(db, issueRow.companyId, issueRow.id,
-            pullRequestUrl, candidate.passSha, headSha);
-          reusedTreeProof = commitTrees !== null;
-          if (!commitTrees) {
-            try {
-              commitTrees = await resolveCommitTrees(issueRow.companyId, reference, candidate.passSha, headSha);
-            } catch {
-              // First unavailable proof follows the existing fail-closed mismatch path.
-            }
-          }
-        }
-        const contentEquivalent = commitTrees !== null && commitTrees.passTreeSha === commitTrees.headTreeSha;
-        const config = integrationConfig(qaPolicy, reference);
-        const integration = headSha !== candidate.passSha && !contentEquivalent && config
-          ? await evaluateIntegration(candidate, details, config, commitTrees?.headParentShas)
-          : { kind: "not_eligible" as const };
-        const integrationPassed = integration.kind === "passed" ? integration.run : null;
-        const failedCheck = integration.kind === "failed"
-          ? integration.run.results?.checks?.find((check) => check.timedOut || check.exitCode !== 0) : undefined;
-        const integrationBody = integrationPassed
-          ? `Merged ${pullRequestLabel} at ${headSha}: clean integration of QA PASS ${candidate.passSha} with ${details.baseRef}; integration checks passed on merged tree ${integrationPassed.targetTreeSha}.`
-          : "";
-        const treeProof = commitTrees ? {
-          passTreeSha: commitTrees.passTreeSha,
-          headTreeSha: commitTrees.headTreeSha,
-          contentEquivalent,
-        } : headSha !== candidate.passSha ? { treeProofUnavailable: true } : {};
-
-          return { candidate, details, headSha, reference, pullRequestLabel, pullRequestUrl, commitTrees, reusedTreeProof, contentEquivalent, integration, integrationPassed, failedCheck, integrationBody, treeProof };
-        };
-        type TargetEvaluation = Awaited<ReturnType<typeof evaluateTarget>>;
         const evaluations: TargetEvaluation[] = [];
         let stopped = false;
         for (const candidate of targets) {
@@ -1389,7 +1399,7 @@ export function qaMergeGateService(
             stopped = true; break;
           }
           if (details.state === "unknown" || !details.headSha) { result.skipped++; stopped = true; break; }
-          evaluations.push(await evaluateTarget(candidate, details, details.headSha));
+          evaluations.push(await evaluateTarget(qaPolicy, candidate, details, details.headSha));
         }
         if (stopped) continue;
         let waiting = false;
@@ -1831,5 +1841,52 @@ export function qaMergeGateService(
     return result;
   };
 
-  return { sweep };
+  /** A human outside the configured reviewers can only approve a review that was escalated to them. */
+  const humanApprovedEscalatedReview = async (row: typeof issues.$inferSelect): Promise<boolean> => {
+    const state = parseIssueExecutionState(row.executionState);
+    if (state?.status !== "pending" || state.currentStageType !== "approval" || !state.lastDecisionId) return false;
+    const [decision] = await db.select().from(issueExecutionDecisions)
+      .where(and(eq(issueExecutionDecisions.id, state.lastDecisionId), eq(issueExecutionDecisions.issueId, row.id)));
+    if (!decision?.actorUserId || decision.stageType !== "review" || decision.outcome !== "approved") return false;
+    const stage = normalizeIssueExecutionPolicy(row.executionPolicy)?.stages.find((candidate) => candidate.id === decision.stageId);
+    return Boolean(stage) && !stage!.participants.some((participant) => participant.userId === decision.actorUserId);
+  };
+
+  /**
+   * Whether the PASS recorded on an approval stage covers every delivered PR, by the same rules the
+   * sweep uses to close: exact SHA, equivalent tree or passed integration check. Read only.
+   * Returns null for projects without final QA.
+   */
+  const evidenceStatus = async (issueId: string): Promise<QaEvidenceStatus | null> => {
+    const [row] = await db.select({ issue: issues, qaPolicy: projects.qaPolicy }).from(issues)
+      .innerJoin(projects, eq(issues.projectId, projects.id))
+      .where(and(eq(issues.id, issueId), sql`${projects.qaPolicy} ->> 'mode' = 'final'`));
+    if (!row) return null;
+    const candidates = qaMergeGateCandidatesFromRow(row.issue, ["pending", "changes_requested"]);
+    if (!candidates.length) {
+      // Any live PR counts, even one whose URL cannot be resolved: it cannot be verified either.
+      const [pullRequest] = await db.select({ id: issueWorkProducts.id }).from(issueWorkProducts)
+        .where(and(
+          eq(issueWorkProducts.issueId, issueId),
+          eq(issueWorkProducts.type, "pull_request"),
+          notInArray(issueWorkProducts.status, ["closed", "archived", "failed"]),
+        )).limit(1);
+      const reviewedPullRequest = qaReviewEvidenceHandoffs(parseIssueExecutionState(row.issue.executionState)?.qaEvidence)
+        .some((handoff) => handoff.kind === "pull_request");
+      if (!pullRequest && !reviewedPullRequest) return "not_applicable";
+      return await humanApprovedEscalatedReview(row.issue) ? "not_applicable" : "unverified";
+    }
+    const delivered = await openPullRequestReferences(issueId);
+    if (delivered.some((reference) => !candidates.some((candidate) => sameReference(candidate.reference, reference)))) return "stale";
+    let status: QaEvidenceStatus = "current";
+    for (const candidate of candidates) {
+      const details = await resolvePullRequestDetails(row.issue.companyId, candidate.reference);
+      if (details.state === "unknown" || !details.headSha) { status = "unverified"; continue; }
+      const evaluation = await evaluateTarget(row.qaPolicy, candidate, details, details.headSha, { readOnly: true });
+      if (evaluation.headSha !== candidate.passSha && !evaluation.contentEquivalent && !evaluation.integrationPassed) return "stale";
+    }
+    return status;
+  };
+
+  return { sweep, evidenceStatus };
 }
